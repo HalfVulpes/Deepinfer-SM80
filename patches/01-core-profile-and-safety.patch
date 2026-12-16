@@ -1,0 +1,3173 @@
+diff --git a/vllm/dsv41_memory.py b/vllm/dsv41_memory.py
+new file mode 100644
+index 0000000..25404f7
+--- /dev/null
++++ b/vllm/dsv41_memory.py
+@@ -0,0 +1,60 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Enable expandable transient allocations after KV registration.
++
++Legacy CUDA IPC requires ordinary segments for exported KV storage.
++Switching the allocator after registration keeps those allocations intact.
++"""
++
++from __future__ import annotations
++
++import os
++
++import torch
++
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++_GiB = float(1 << 30)
++
++
++def _env_flag(name: str) -> bool:
++    return os.environ.get(name, "0").strip().lower() in ("1", "true", "yes", "on")
++
++
++def expandable_after_kv_enabled() -> bool:
++    return _env_flag("VLLM_DSV41_EXPANDABLE_AFTER_KV")
++
++
++def _env_requests_expandable() -> bool:
++    return "expandable_segments:true" in os.environ.get(
++        "PYTORCH_CUDA_ALLOC_CONF", ""
++    ).replace(" ", "").lower()
++
++
++def maybe_enable_expandable_after_kv() -> bool:
++    """Call once the KV cache is allocated and registered with the connector.
++
++    Returns True when expandable segments were switched on.
++    """
++    if not expandable_after_kv_enabled() or not torch.cuda.is_available():
++        return False
++    if _env_requests_expandable():
++        # Already expandable for every allocation; nothing to do (and vLLM
++        # would have rejected this together with a KV connector anyway).
++        return False
++    before = torch.cuda.memory_reserved()
++    # Release the cached free blocks the profile/warmup runs left in ordinary
++    # segments; the KV cache, weights and workspaces are live and unaffected.
++    torch.cuda.empty_cache()
++    setter = getattr(torch._C, "_accelerator_setAllocatorSettings", None)
++    if setter is None:
++        setter = torch.cuda.memory._set_allocator_settings
++    setter("expandable_segments:True")
++    logger.info(
++        "DSV41 memory: expandable segments enabled after KV allocation "
++        "(reserved %.2f -> %.2f GiB; KV/weights stay in ordinary segments).",
++        before / _GiB,
++        torch.cuda.memory_reserved() / _GiB,
++    )
++    return True
+diff --git a/vllm/dsv41_opt_profile.py b/vllm/dsv41_opt_profile.py
+new file mode 100644
+index 0000000..83d91f2
+--- /dev/null
++++ b/vllm/dsv41_opt_profile.py
+@@ -0,0 +1,133 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Early, dependency-free defaults for a four-way tensor-parallel launch."""
++
++import json
++import logging
++import os
++import sys
++from pathlib import Path
++
++PROFILE = "VLLM_DSV41_OPT_PROFILE"
++TP4 = {
++    "VLLM_DSV41_EXPANDABLE_AFTER_KV": "1",
++    "VLLM_DSV41_OFFLOAD_VISION_EMBED": "1",
++    "VLLM_DSV41_SHARE_CAPTURE_STREAM": "1",
++    "VLLM_DSV41_MARLIN_CLEAN_REPACK": "1",
++    "VLLM_DSV41_DENSE_MXFP8": "1",
++    "VLLM_DSV41_DENSE_MXFP8_DECODE": "1",
++    "VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD": "0",
++    "VLLM_DSV4_MXFP4_DECODE": "1",
++    "VLLM_DSV41_MOE_PREFILL_SPLIT": "1",
++    "VLLM_DSV41_FUSED_WQB_IDX": "1",
++    "VLLM_DSV41_FAST_GATE_TOPK": "1",
++    "VLLM_DSV41_THIN_WOA": "1",
++    "VLLM_DSV41_ENGRAM_PACKED_HOST": "1",
++    "VLLM_DSV41_ENGRAM_NUMA_BIND": "1",
++    "VLLM_DSV41_ENGRAM_CPU_PREFETCH": "1",
++    "VLLM_DSV41_ENGRAM_CPU_COMPACT_H2D": "1",
++    "VLLM_DSV41_DECODE_LOGITS_CHUNK": "1",
++    "VLLM_DSV41_PREFILL_AMPERE_MHC": "1",
++}
++_OPTIONS = {
++    "-tp": "tp", "--tensor-parallel-size": "tp",
++    "-pp": "pp", "--pipeline-parallel-size": "pp",
++    "-dp": "dp", "--data-parallel-size": "dp",
++    "--model": "model",
++}
++
++
++def _supported(config):
++    if not isinstance(config, dict):
++        return False
++    if config.get("model_type") in ("deepseek_v4", "deepseek_v41", "deepseek_v4_1"):
++        return True
++    architectures = config.get("architectures")
++    return isinstance(architectures, list) and any(
++        arch in (
++            "DeepseekV4ForCausalLM", "DeepseekV4ForConditionalGeneration",
++            "DeepseekV41ForCausalLM", "DeepseekV41VLForConditionalGeneration",
++        )
++        for arch in architectures
++    )
++
++
++def resolve_auto_profile(argv=None):
++    args = list(sys.argv[1:] if argv is None else argv)
++    options = {"tp": "1", "pp": "1", "dp": "1"}
++    if "serve" in args:
++        model = args[args.index("serve") + 1 :][:1]
++        if model and not model[0].startswith("-"):
++            options["model"] = model[0]
++    elif args and not args[0].startswith("-"):
++        options["model"] = args[0]
++    tokens = iter(args)
++    for token in tokens:
++        key, sep, value = token.partition("=")
++        key = key.replace("_", "-")
++        if key in ("--config", "--enable-expert-parallel", "-ep"):
++            return None
++        if key in _OPTIONS:
++            options[_OPTIONS[key]] = value if sep else next(tokens, "")
++    if (options["tp"], options["pp"], options["dp"]) != ("4", "1", "1"):
++        return None
++    if not options.get("model"):
++        return None
++    try:
++        path = Path(options["model"]) / "config.json"
++        config = json.loads(path.read_text(encoding="utf-8"))
++    except (OSError, ValueError):
++        return None
++    if _supported(config) or (
++        isinstance(config, dict) and _supported(config.get("text_config"))
++    ):
++        return "tp4"
++    return None
++
++
++def apply(argv=None):
++    mode = os.environ.get(PROFILE, "auto").strip().lower()
++    if mode == "auto":
++        mode = resolve_auto_profile(argv)
++    if mode in (None, "off"):
++        return None
++    if mode != "tp4":
++        logging.getLogger(__name__).warning("Ignoring invalid %s=%r", PROFILE, mode)
++        return None
++
++    root = Path(__file__).resolve().parent
++    engram = root / "models/deepseek_v41/common/_dsv41_engram_cpu.so"
++    dense = "_dsv41_dense_mxfp8.so"
++    dense_override = os.environ.get("VLLM_DSV41_DENSE_MXFP8_LIB")
++    dense_available = (
++        Path(dense_override).exists() if dense_override else
++        (root / dense).exists() or
++        (root / "model_executor/kernels/linear/mxfp8" / dense).exists()
++    )
++    missing = {}
++    if not engram.exists():
++        missing["VLLM_DSV41_ENGRAM_CPU_PREFETCH"] = engram.name
++        missing["VLLM_DSV41_ENGRAM_CPU_COMPACT_H2D"] = engram.name
++    if not dense_available:
++        missing["VLLM_DSV41_DENSE_MXFP8"] = dense
++        missing["VLLM_DSV41_DENSE_MXFP8_DECODE"] = dense
++        missing["VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD"] = dense
++
++    summary = []
++    for key, default in TP4.items():
++        label = key.removeprefix("VLLM_")
++        if key in missing and key not in os.environ:
++            summary.append(f"{label} skipped (missing {missing[key]})")
++            continue
++        value = os.environ.setdefault(key, default)
++        summary.append(f"{label}={value!r}")
++    os.environ[PROFILE] = mode
++    logger = logging.getLogger(__name__)
++    if not logger.hasHandlers():
++        # env_override runs before vLLM configures logging. Keep the fallback
++        # local so importing this module never changes the root logger.
++        logger = logging.Logger(__name__, level=logging.INFO)
++        handler = logging.StreamHandler()
++        handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
++        logger.addHandler(handler)
++    logger.info("DSV41 tp4 effective settings %s", " ".join(summary))
++    return mode
+diff --git a/vllm/entrypoints/openai/chat_completion/deepseek_thinking.py b/vllm/entrypoints/openai/chat_completion/deepseek_thinking.py
+new file mode 100644
+index 0000000..b1476c6
+--- /dev/null
++++ b/vllm/entrypoints/openai/chat_completion/deepseek_thinking.py
+@@ -0,0 +1,64 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""DeepSeek V4 / V4.1 request-level ``thinking`` switch (DeepSeek API format).
++
++DeepSeek's API takes ``"thinking": {"type": "enabled" | "disabled"}`` at the
++top level of a chat request. vLLM keeps unknown top-level fields in
++``model_extra`` and otherwise ignores them, so the DeepSeek tokenizers and
++output parsers (which read ``chat_template_kwargs``) fell back to thinking mode.
++
++One shared implementation for every DeepSeek architecture listed in
++``DEEPSEEK_THINKING_ARCHITECTURES`` (the V4-Flash image stacks its series on
++the V4.1 series, so both models use this file). The switch is copied into
++``chat_template_kwargs["thinking"]`` once, before the parser and the renderer
++read the kwargs, so both see the same value (and a PD prefill/decode pair
++renders the same prompt). An explicit ``chat_template_kwargs.thinking`` /
++``enable_thinking`` wins.
++"""
++
++from typing import Any
++
++# V4: Vision-Exp checkpoints declare DeepseekV4ForCausalLM and resolve to
++# DeepseekV4ForConditionalGeneration. V4.1: DeepseekV41ForCausalLM (declared
++# and resolved).
++DEEPSEEK_THINKING_ARCHITECTURES = frozenset(
++    {
++        "DeepseekV4ForCausalLM",
++        "DeepseekV4ForConditionalGeneration",
++        "DeepseekV41ForCausalLM",
++        "DeepseekV41VLForConditionalGeneration",
++    }
++)
++_TYPES = {"enabled": True, "disabled": False}
++
++
++def is_deepseek_thinking_model(architectures: Any) -> bool:
++    return any(a in DEEPSEEK_THINKING_ARCHITECTURES for a in (architectures or ()))
++
++
++def apply_deepseek_thinking(request: Any, architectures: Any) -> str | None:
++    """Fold a top-level ``thinking`` into ``chat_template_kwargs``.
++
++    Returns an error message for an invalid value, otherwise None. Requests
++    for other architectures, or without a top-level ``thinking``, are not
++    modified.
++    """
++    if not is_deepseek_thinking_model(architectures):
++        return None
++    extra = getattr(request, "model_extra", None) or {}
++    if "thinking" not in extra:
++        return None
++    value = extra["thinking"]
++    kind = value.get("type") if isinstance(value, dict) else None
++    if not isinstance(kind, str) or kind not in _TYPES:
++        return (
++            "'thinking' must be an object {\"type\": \"enabled\"} or "
++            f"{{\"type\": \"disabled\"}}; got {value!r}"
++        )
++    kwargs = dict(request.chat_template_kwargs or {})
++    if "thinking" not in kwargs and "enable_thinking" not in kwargs:
++        # both keys: build_chat_params derives enable_thinking from
++        # reasoning_effort unless it is present, and the tokenizers OR them
++        kwargs["thinking"] = kwargs["enable_thinking"] = _TYPES[kind]
++        request.chat_template_kwargs = kwargs
++    return None
+diff --git a/vllm/entrypoints/openai/chat_completion/serving.py b/vllm/entrypoints/openai/chat_completion/serving.py
+index ddf60d4..fdc7724 100644
+--- a/vllm/entrypoints/openai/chat_completion/serving.py
++++ b/vllm/entrypoints/openai/chat_completion/serving.py
+@@ -42,6 +42,9 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
+     ChatCompletionStreamResponse,
+     ChatMessage,
+ )
++from vllm.entrypoints.openai.chat_completion.deepseek_thinking import (
++    apply_deepseek_thinking,
++)
+ from vllm.entrypoints.openai.chat_completion.stream_processor import (
+     ChatStreamProcessor,
+ )
+@@ -321,6 +324,17 @@ class OpenAIServingChat(GenerateBaseServing):
+         # Streaming response
+         tokenizer = self.renderer.tokenizer
+         assert tokenizer is not None
++        # DeepSeek V4 / V4.1: top-level thinking {type} -> chat_template_kwargs,
++        # before the parser and the renderer read them
++        thinking_error = apply_deepseek_thinking(
++            request,
++            [
++                *(getattr(self.model_config, "architectures", None) or ()),
++                *(getattr(self.model_config.hf_config, "architectures", None) or ()),
++            ],
++        )
++        if thinking_error is not None:
++            return self.create_error_response(thinking_error, param="thinking")
+         chat_template_kwargs = self._effective_chat_template_kwargs(request)
+         parser: Parser | None = None
+         if self.parser_cls is not None:
+diff --git a/vllm/entrypoints/serve/utils/api_utils.py b/vllm/entrypoints/serve/utils/api_utils.py
+index 5afc9ab..b8b63fe 100644
+--- a/vllm/entrypoints/serve/utils/api_utils.py
++++ b/vllm/entrypoints/serve/utils/api_utils.py
+@@ -3,11 +3,15 @@
+ 
+ import asyncio
+ import functools
++import json
+ from collections.abc import Sequence
+ from http import HTTPStatus
+ from typing import Any
+ 
+-import orjson
++try:
++    import orjson
++except ImportError:
++    orjson = None  # type: ignore[assignment]
+ from fastapi import Request
+ from fastapi.exceptions import RequestValidationError
+ from fastapi.responses import JSONResponse, Response
+@@ -23,6 +27,14 @@ from vllm.platforms import current_platform
+ logger = init_logger(__name__)
+ 
+ 
++def _json_default(obj: Any) -> Any:
++    if hasattr(obj, "tolist"):
++        return obj.tolist()
++    if hasattr(obj, "item"):
++        return obj.item()
++    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
++
++
+ def create_json_response(
+     result: BaseModel | Sequence[BaseModel] | dict[str, Any],
+     *,
+@@ -38,6 +50,16 @@ def create_json_response(
+         content = result
+     else:
+         content = [item.model_dump() for item in result]
++    if orjson is None:
++        try:
++            body = json.dumps(
++                content, default=_json_default, allow_nan=False, separators=(",", ":")
++            ).encode("utf-8")
++        except TypeError:
++            return JSONResponse(content=content, status_code=status_code)
++        return Response(
++            content=body, status_code=status_code, media_type="application/json"
++        )
+     try:
+         body = orjson.dumps(
+             content, option=orjson.OPT_NON_STR_KEYS | orjson.OPT_SERIALIZE_NUMPY
+diff --git a/vllm/env_override.py b/vllm/env_override.py
+index 54c668b..9ce839b 100644
+--- a/vllm/env_override.py
++++ b/vllm/env_override.py
+@@ -4,6 +4,11 @@
+ import importlib.util
+ import os
+ 
++# Resolve launch defaults before worker processes inherit the environment.
++from vllm.dsv41_opt_profile import apply as _dsv41_apply_opt_profile
++
++_dsv41_apply_opt_profile()
++
+ 
+ def _get_torch_root():
+     """Locate the installed torch package without importing it."""
+diff --git a/vllm/models/deepseek_v41/nvidia/model.py b/vllm/models/deepseek_v41/nvidia/model.py
+index 238b5c8..d9a538f 100644
+--- a/vllm/models/deepseek_v41/nvidia/model.py
++++ b/vllm/models/deepseek_v41/nvidia/model.py
+@@ -33,15 +33,6 @@ from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton
+ from vllm.model_executor.layers.fused_moe import (
+     fused_moe_make_expert_params_mapping,
+ )
+-from vllm.model_executor.layers.fused_moe.experts.trtllm_mxfp4_moe import (
+-    TrtLlmMxfp4ExpertsModular,
+-    TrtLlmMxfp4Mxfp8ExpertsModular,
+-)
+-from vllm.model_executor.layers.fused_moe.moe_output import (
+-    MoEOutput,
+-    UnfinalizedMoEOutput,
+-)
+-from vllm.model_executor.layers.fused_moe.runner.moe_runner import _unpack
+ from vllm.model_executor.layers.layernorm import RMSNorm
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+ from vllm.model_executor.layers.quantization import QuantizationConfig
+@@ -118,7 +109,6 @@ from .ops.mhc import (
+     hc_expand,
+     init_ampere_all_reduce,
+     init_mhc_all_reduce,
+-    mhc_all_reduce_max_tokens,
+     mhc_boundary_weight,
+     mhc_pre_delayed_ampere,
+     mhc_pre_delayed_overlap,
+@@ -131,7 +121,6 @@ from .ops.mhc import (
+     use_ampere_mhc,
+ )
+ from .pipeline import PipelineBoundary, PipelineRelay, get_pipeline_boundaries
+-from .quantization import DeferringMarlinExperts
+ from .specialized_decode import records_decode_metadata, specialized_decode_config
+ from .specialized_decode.ampere import is_ampere
+ from .specialized_decode.hopper import is_hopper
+@@ -173,55 +162,6 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
+             image_sentinel_lo=IMAGE_SENTINEL_BASE_ID,
+         )
+ 
+-    def defer_finalize(self) -> None:
+-        """Leave the routed top-k reduction to the next fused all-reduce + mHC.
+-
+-        Only experts that can stop after GEMM2 defer: the modular TRTLLM MXFP4
+-        experts (SM100) and the SM80 and SM90 Marlin experts. The fused kernel
+-        takes as many tokens as its boundaries do.
+-        """
+-        moe_config = self.experts.moe_config
+-        experts_cls = getattr(
+-            self.experts.routed_experts.quant_method, "experts_cls", None
+-        )
+-        if (
+-            experts_cls
+-            in (
+-                TrtLlmMxfp4ExpertsModular,
+-                TrtLlmMxfp4Mxfp8ExpertsModular,
+-                DeferringMarlinExperts,
+-            )
+-            and self.experts.routed_scaling_factor == 1.0
+-        ):
+-            max_num_tokens = mhc_all_reduce_max_tokens()
+-            moe_config.defer_moe_finalize(max_num_tokens)
+-            if moe_config.use_deferred_moe_finalize:
+-                logger.info_once(
+-                    "DSV4.1 mHC: MoE top-k finalize fused into the all-reduce for "
+-                    "up to %d tokens.",
+-                    max_num_tokens,
+-                )
+-
+-    def defers_finalize(self, num_tokens: int) -> bool:
+-        return (
+-            not self.use_native_mega_moe
+-            and self.experts.moe_config.should_defer_moe_finalize(num_tokens)
+-        )
+-
+-    def forward_unfinalized(
+-        self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None
+-    ) -> MoEOutput:
+-        """`forward` with the routed top-k reduction and all-reduce left open."""
+-        # The runner's custom op returns tensors only, so run its body directly.
+-        shared_output, routed = _unpack(
+-            self.experts._forward_impl(
+-                hidden_states, hidden_states, hidden_states, input_ids
+-            )
+-        )
+-        assert shared_output is not None
+-        assert isinstance(routed, UnfinalizedMoEOutput)
+-        return MoEOutput(routed=routed, shared_output=shared_output)
+-
+ 
+ def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
+     """Pick the CUDA sparse-MLA attention class for the configured backend.
+@@ -591,7 +531,7 @@ class DeepseekV4DecoderLayer(nn.Module):
+ 
+     def forward(
+         self,
+-        x: torch.Tensor | MoEOutput,
++        x: torch.Tensor,
+         positions: torch.Tensor,
+         input_ids: torch.Tensor | None,
+         pre_mix: torch.Tensor | None = None,
+@@ -604,7 +544,7 @@ class DeepseekV4DecoderLayer(nn.Module):
+         capture_previous_aux: bool = False,
+         mega_gate_metadata: MegaGateRoutingMetadata | None = None,
+     ) -> tuple[
+-        torch.Tensor | MoEOutput,
++        torch.Tensor,
+         torch.Tensor,
+         torch.Tensor,
+         torch.Tensor,
+@@ -767,18 +707,14 @@ class DeepseekV4DecoderLayer(nn.Module):
+             reduce_results=self.fuse_mhc_all_reduce,
+             boundary_weight=self.hc_ffn_boundary_weight,
+         )
+-        if self.fuse_mhc_all_reduce and self.ffn.defers_finalize(x.shape[0]):
+-            # The next layer's first boundary finalizes it with the all-reduce.
+-            x = self.ffn.forward_unfinalized(x, input_ids)
+-        else:
+-            x = self.ffn(x, input_ids, mega_gate_metadata)
++        x = self.ffn(x, input_ids, mega_gate_metadata)
+         if mhc_stream is not None:
+             torch.cuda.current_stream().wait_stream(mhc_stream)
+         return x, residual, post_mix, res_mix, ffn_pre, previous_aux
+ 
+     def write_kv(
+         self,
+-        x: torch.Tensor | MoEOutput,
++        x: torch.Tensor,
+         positions: torch.Tensor,
+         input_ids: torch.Tensor | None,
+         pre_mix: torch.Tensor,
+@@ -911,7 +847,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+         # Keep mHC independent of the streams used inside attention.
+         mhc_overlap = supports_mhc_overlap(vllm_config)
+         ampere_mhc_overlap = supports_ampere_mhc_overlap(vllm_config)
+-        mhc_stream = torch.cuda.Stream() if mhc_overlap or ampere_mhc_overlap else None
++        mhc_stream = (
++            torch.cuda.Stream(priority=-1) if mhc_overlap or ampere_mhc_overlap else None
++        )
+         # SM100's overlap path and SM90's SM80-kernel boundaries (which
+         # supports_mhc_all_reduce tells apart) fuse the all-reduce; SM80's
+         # boundaries take it with their own two-shot kernel.
+@@ -921,6 +859,16 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+             and not self.use_sequence_parallel
+             and supports_ampere_all_reduce(vllm_config)
+         )
++        # Resolve collectively before capture. NODE supports reduction only.
++        ag_ok = False
++        if ampere_all_reduce:
++            from .specialized_decode.ampere.all_reduce import (
++                ampere_peer_topology,
++                supports_ampere_all_gather,
++            )
++
++            topo = ampere_peer_topology()
++            ag_ok = supports_ampere_all_gather(topo)
+         self.fuse_mhc_all_reduce = (
+             (mhc_overlap or ampere_mhc_overlap) and fused_all_reduce
+         ) or ampere_all_reduce
+@@ -933,8 +881,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+                 from .specialized_decode.ampere.indexer import init_ampere_all_gather
+ 
+                 init_ampere_all_reduce(vllm_config)
+-                # The row-sharded indexers' gathers need the same peer access.
+-                init_ampere_all_gather(vllm_config)
++                if ag_ok:
++                    init_ampere_all_gather(vllm_config)
+ 
+         # Reserved topk indices buffer for all Indexer layers to reuse.
+         self.topk_indices_buffer = torch.empty(
+@@ -1055,21 +1003,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+         if (is_ampere() or is_hopper()) and not self.use_sequence_parallel:
+             from .specialized_decode.ampere.columns import supports_column_gathers
+ 
+-            self.column_gathers = supports_column_gathers(vllm_config)
++            self.column_gathers = ag_ok and supports_column_gathers(vllm_config)
+         if self.column_gathers:
+             self._init_engram_column_gathers(vllm_config)
+-        if self.fuse_mhc_all_reduce and vllm_config.lora_config is None:
+-            # A MoE's top-k finalize folds into the next layer's first mHC
+-            # boundary, which the last local layer lacks and an engram layer
+-            # replaces with its own all-reduce. Experts with LoRA always
+-            # finalize themselves.
+-            local_layers = list(islice(self.layers, self.start_layer, self.end_layer))
+-            for layer, successor in zip(local_layers, local_layers[1:]):
+-                assert isinstance(layer, DeepseekV4DecoderLayer)
+-                assert isinstance(successor, DeepseekV4DecoderLayer)
+-                if successor.engram is None:
+-                    layer.ffn.defer_finalize()
+-
+         # Decoder-side SWA bounded replay: in eager prefill steps the layers past
+         # the last KV source run on each request's trailing window only
+         # (decoder_replay_layers.py).
+@@ -1429,7 +1365,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+     def _run_layers(
+         self,
+         layer_ids: range,
+-        hidden_states: torch.Tensor | MoEOutput,
++        hidden_states: torch.Tensor,
+         positions: torch.Tensor,
+         input_ids: torch.Tensor | None,
+         pre_mix: torch.Tensor | None,
+@@ -1440,7 +1376,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+         engram_hashes: torch.Tensor | None = None,
+         engram_mask: torch.Tensor | None = None,
+     ) -> tuple[
+-        torch.Tensor | MoEOutput, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
++        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+     ]:
+         # Every layer's post runs inside the next layer's fused pre, so aux
+         # hidden states are read back from there instead of recomputed.
+@@ -1473,7 +1409,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+ 
+     def _collapse(
+         self,
+-        hidden_states: torch.Tensor | MoEOutput,
++        hidden_states: torch.Tensor,
+         residual: torch.Tensor,
+         post_mix: torch.Tensor,
+         res_mix: torch.Tensor,
+@@ -1495,7 +1431,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+ 
+     def _run_replay_layers(
+         self,
+-        hidden_states: torch.Tensor | MoEOutput,
++        hidden_states: torch.Tensor,
+         positions: torch.Tensor,
+         input_ids: torch.Tensor | None,
+         pre_mix: torch.Tensor,
+@@ -1624,8 +1560,14 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+         params_dict = dict(self.named_parameters())
+         loaded_params: set[str] = set()
+ 
+-        # Pre-compute expert mapping ONCE.
++        # Pre-compute expert mapping ONCE and index by weight_name for O(1)
++        # lookup instead of scanning all 3*n_routed_experts entries per tensor.
+         expert_mapping = self.get_expert_mapping()
++        expert_mapping_by_wname: dict[
++            str, list[tuple[str, str, int, str]]
++        ] = {}
++        for mapping in expert_mapping:
++            expert_mapping_by_wname.setdefault(mapping[1], []).append(mapping)
+ 
+         # Block-FP8 shared experts: pad the intermediate up to the TP-uniform
+         # block count so the standard loaders below slice it evenly (trailing
+@@ -1685,7 +1627,19 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+                     ):
+                         loaded_weight = loaded_weight.view(torch.uint8)
+                     name_mapped = None
+-                    for mapping in expert_mapping:
++                    # O(1) lookup by "experts.<id>.<proj>." substring.
++                    candidates = None
++                    exp_pos = name.find("experts.")
++                    if exp_pos >= 0:
++                        d1 = name.find(".", exp_pos + 8)
++                        d2 = name.find(".", d1 + 1) if d1 >= 0 else -1
++                        if d2 >= 0:
++                            candidates = expert_mapping_by_wname.get(
++                                name[exp_pos : d2 + 1]
++                            )
++                    if candidates is None:
++                        candidates = expert_mapping
++                    for mapping in candidates:
+                         param_name, weight_name, expert_id, expert_shard_id = mapping
+                         if weight_name not in name:
+                             continue
+@@ -2039,6 +1993,9 @@ class DeepseekV41LLMForCausalLM(
+         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+ 
+     def process_weights_after_loading(self) -> None:
++        import gc
++        import os
++
+         self.model.finalize_mhc_broadcast_weights()
+         config = self.model.vllm_config
+         if config.engram_config and config.engram_config.use_thp:
+@@ -2055,5 +2012,32 @@ class DeepseekV41LLMForCausalLM(
+                 if layer.engram is not None:
+                     layer.engram.embed_tokens.collapse_huge_pages()
+ 
++        if (
++            os.environ.get("VLLM_DSV41_OFFLOAD_VISION_EMBED", "0") == "1"
++            and isinstance(self.model.embed_tokens, VocabParallelEmbedding)
++            and self.model.embed_tokens.weight.is_cuda
++        ):
++            from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
++            from ..common.engram import _exact_pinned_tensor
++
++            w = self.model.embed_tokens.weight.data
++            dev_idx = w.device.index
++            pinned = _exact_pinned_tensor(tuple(w.shape), w.dtype, dev_idx)
++            if pinned is None:
++                pinned = torch.empty(w.shape, dtype=w.dtype, pin_memory=True)
++            pinned.copy_(w, non_blocking=False)
++            uva_view = get_accelerator_view_from_cpu_tensor(pinned)
++            self.model._pinned_embed_host = pinned
++            self.model.embed_tokens.weight = nn.Parameter(uva_view, requires_grad=False)
++            del w
++
++        if (
++            os.environ.get("VLLM_DSV41_MARLIN_CLEAN_REPACK", "0") == "1"
++            or os.environ.get("VLLM_DSV41_OFFLOAD_VISION_EMBED", "0") == "1"
++        ):
++            gc.collect()
++            if torch.cuda.is_available():
++                torch.cuda.empty_cache()
++
+     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
+         return self.model.get_expert_mapping()
+diff --git a/vllm/models/deepseek_v41/nvidia/model_state.py b/vllm/models/deepseek_v41/nvidia/model_state.py
+index bd4aaf3..13ff5d7 100644
+--- a/vllm/models/deepseek_v41/nvidia/model_state.py
++++ b/vllm/models/deepseek_v41/nvidia/model_state.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ from dataclasses import replace
++import os
+ from typing import Any
+ 
+ import numpy as np
+@@ -176,13 +177,16 @@ def _skip_tail_min_remaining(vllm_config: VllmConfig, window: int) -> int | None
+     priority preemption can return its step's budget. The second window covers the
+     few tokens MTP lookahead or max_model_len shave off a chunk."""
+     if (
+-        vllm_config.model_config.supports_multimodal_inputs
++        (
++            vllm_config.model_config.supports_multimodal_inputs
++            and vllm_config.compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
++        )
+         or vllm_config.scheduler_config.policy == "priority"
+     ):
+         return None
+     compilation = vllm_config.compilation_config
+     max_graph_tokens = 0
+-    if compilation.cudagraph_mode != CUDAGraphMode.NONE:
++    if compilation.cudagraph_mode.has_piecewise_cudagraphs():
+         max_graph_tokens = compilation.max_cudagraph_capture_size or 0
+     scheduler = vllm_config.scheduler_config
+     spec = vllm_config.speculative_config
+@@ -366,6 +370,40 @@ class DeepseekV41ModelState(DefaultModelState):
+             BLOCK_DEPTH=triton.next_power_of_2(depth),
+         )
+ 
++    @property
++    def _in_graph_text_embed(self) -> bool:
++        return (
++            self.prompt_embeds_state is None
++            and self.vllm_config.compilation_config.cudagraph_mode
++            == CUDAGraphMode.FULL_DECODE_ONLY
++            and os.environ.get("VLLM_DSV41_IN_GRAPH_TEXT_EMBED", "0") == "1"
++        )
++
++    def dummy_inputs_embeds(
++        self, num_tokens: int, input_ids: torch.Tensor | None = None
++    ) -> torch.Tensor | None:
++        if self._in_graph_text_embed and input_ids is None:
++            return None
++        return super().dummy_inputs_embeds(num_tokens, input_ids)
++
++    def prepare_inputs_embeds(
++        self,
++        scheduled_encoder_inputs: dict[str, list[int]],
++        input_batch: InputBatch,
++        req_states: Any,
++    ) -> torch.Tensor | None:
++        if self._in_graph_text_embed and not scheduled_encoder_inputs:
++            if not input_batch.has_prefill:
++                return None
++            if self.encoder_cache is None or not any(
++                bool(self.encoder_cache.mm_features.get(rid))
++                for rid in input_batch.req_ids[: input_batch.num_reqs]
++            ):
++                return None
++        return super().prepare_inputs_embeds(
++            scheduled_encoder_inputs, input_batch, req_states
++        )
++
+     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
+         model_inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)
+         if self.lookback_token_ids is not None:
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/model_state.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/model_state.py
+index 8a68f5e..3036e9d 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/model_state.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/model_state.py
+@@ -19,6 +19,7 @@ profiling).
+ """
+ 
+ from dataclasses import replace
++import os
+ from typing import Any
+ 
+ import numpy as np
+@@ -208,21 +209,29 @@ class DeepseekV41MetadataGraphModelState(DeepseekV41ModelState):
+     ) -> None:
+         # Record the metadata build of every decode step the FULL decode graphs
+         # serve, on dummy batches of that step's shape.
++        from contextlib import nullcontext
++
+         self.graphs.release()
+         if self.graphs.can_record(attn_groups):
+-            for key in self.graphs.capture_keys():
+-                self._recording = key
+-                try:
+-                    self.prepare_attn(
+-                        padded_decode_batch(key, input_buffers, self.max_model_len),
+-                        CUDAGraphMode.FULL,
+-                        block_tables.get_dummy_block_tables(key[1]),
+-                        block_tables.get_dummy_slot_mappings(key[3]),
+-                        attn_groups,
+-                        kv_cache_config,
+-                    )
+-                finally:
+-                    self._recording = None
++            use_shared = (
++                stream is not None
++                and os.environ.get("VLLM_DSV41_SHARE_CAPTURE_STREAM", "0") == "1"
++            )
++            ctx = torch.cuda.stream(stream) if use_shared else nullcontext()
++            with ctx:
++                for key in self.graphs.capture_keys():
++                    self._recording = key
++                    try:
++                        self.prepare_attn(
++                            padded_decode_batch(key, input_buffers, self.max_model_len),
++                            CUDAGraphMode.FULL,
++                            block_tables.get_dummy_block_tables(key[1]),
++                            block_tables.get_dummy_slot_mappings(key[3]),
++                            attn_groups,
++                            kv_cache_config,
++                        )
++                    finally:
++                        self._recording = None
+         super().capture_inner_cudagraphs(
+             input_buffers, block_tables, attn_groups, kv_cache_config, stream
+         )
+diff --git a/vllm/models/deepseek_v41/nvidia/vl_model.py b/vllm/models/deepseek_v41/nvidia/vl_model.py
+index 4f75170..b7f223c 100644
+--- a/vllm/models/deepseek_v41/nvidia/vl_model.py
++++ b/vllm/models/deepseek_v41/nvidia/vl_model.py
+@@ -23,6 +23,7 @@ import torch
+ from torch import nn
+ 
+ from vllm.distributed import get_tensor_model_parallel_world_size
++from vllm.logger import init_logger
+ from vllm.model_executor.models.interfaces import (
+     MultiModalEmbeddings,
+     SupportsEagle3,
+@@ -34,6 +35,7 @@ from vllm.model_executor.models.interfaces import (
+ from vllm.model_executor.models.module_mapping import MultiModelKeys
+ from vllm.model_executor.models.utils import (
+     AutoWeightsLoader,
++    StageMissingLayer,
+     WeightsMapper,
+     maybe_prefix,
+ )
+@@ -63,6 +65,9 @@ from .model import (
+ )
+ 
+ 
++logger = init_logger(__name__)
++
++
+ class DeepseekV4VLImagePixelInputs(TensorSchema):
+     """ViT patch inputs for one batched set of images.
+ 
+@@ -330,9 +335,76 @@ class DeepseekV41ForCausalLM(
+         """Pre-hc_head residual stream buffer for the MTP/DSpark draft model."""
+         return self.language_model.get_mtp_target_hidden_states()
+ 
++    def set_moe_parameters(self) -> None:
++        if hasattr(self.language_model, "set_moe_parameters"):
++            self.language_model.set_moe_parameters()
++
++    def build_specialized_decode(self, *args, **kwargs):
++        return self.language_model.build_specialized_decode(*args, **kwargs)
++
++    def _maybe_offload_vision_tower(self) -> None:
++        import os
++
++        if isinstance(self.vision, StageMissingLayer):
++            return
++        if os.environ.get("VLLM_DSV41_OFFLOAD_VISION_EMBED", "0") == "1":
++            if not (hasattr(self.vision, "offload_to_cpu")
++                    and hasattr(self.aligner, "offload_to_cpu")):
++                logger.warning_once("Vision CPU offload unavailable, keeping weights resident")
++                return
++            try:
++                self.vision.offload_to_cpu()
++            finally:
++                self.aligner.offload_to_cpu()
++            torch.cuda.empty_cache()
++
++    def is_unused_checkpoint_weight(self, name: str) -> bool:
++        """Skip safetensors shards whose tensors this model does not load."""
++        return name.startswith("mtp.")
++
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+-        loader = AutoWeightsLoader(self)
+-        return loader.load_weights(self.hf_to_vllm_mapper.apply(weights))
++        # Stream language_model.model.* directly in safetensors shard order so
++        # we never materialize or lexicographically sort all ~96K tensors across
++        # 48 shards (which thrashes Linux page cache when Engram is pinned).
++        # Only buffer the ~267 tiny non-backbone tensors (vision/aligner/
++        # delimiters/lm_head) for AutoWeightsLoader's prefix groupby.
++        other_weights: list[tuple[str, torch.Tensor]] = []
++        lm_model_prefix = "language_model.model."
++        lm_model_prefix_len = len(lm_model_prefix)
++
++        extra_mapper = AutoWeightsLoader.REMOVE_UNUSED_ROTARY_EMBEDS_MAPPER
++        lm_quant = getattr(self.language_model, "quant_config", None) or getattr(
++            self.language_model.model, "quant_config", None
++        )
++        if lm_quant is not None:
++            extra_mapper = (
++                lm_quant.get_cache_scale_mapper()
++                | lm_quant.get_checkpoint_weight_mapper()
++                | extra_mapper
++            )
++
++        def _lm_model_stream() -> Iterable[tuple[str, torch.Tensor]]:
++            for name, tensor in extra_mapper.apply(
++                self.hf_to_vllm_mapper.apply(weights)
++            ):
++                if name.startswith(lm_model_prefix):
++                    yield name[lm_model_prefix_len:], tensor
++                else:
++                    other_weights.append((name, tensor))
++
++        loaded_lm = self.language_model.model.load_weights(_lm_model_stream())
++        loaded_params = {f"{lm_model_prefix}{p}" for p in loaded_lm}
++        if other_weights:
++            other_weights.sort(key=lambda x: x[0])
++            loader = AutoWeightsLoader(self)
++            loaded_params |= loader.load_weights(other_weights)
++        self._maybe_offload_vision_tower()
++        return loaded_params
++
++    def process_weights_after_loading(self) -> None:
++        # The loader invokes the language model hook first (children first).
++        if not getattr(self.vision, "_cpu_offloaded", False):
++            self._maybe_offload_vision_tower()
+ 
+     def get_mm_mapping(self) -> MultiModelKeys:
+         """Get the module prefixes in the multimodal model."""
+diff --git a/vllm/parser/deepseek_v4.py b/vllm/parser/deepseek_v4.py
+index 1e92354..668a1c8 100644
+--- a/vllm/parser/deepseek_v4.py
++++ b/vllm/parser/deepseek_v4.py
+@@ -33,7 +33,7 @@ from vllm.parser.engine.parser_engine_config import (
+     ParserState,
+     Transition,
+ )
+-from vllm.tool_parsers.utils import find_tool_properties
++from vllm.tool_parsers.utils import find_tool_name, find_tool_properties
+ 
+ if TYPE_CHECKING:
+     from vllm.tokenizers import TokenizerLike
+@@ -129,10 +129,19 @@ def _dsml_arg_converter(
+         if open_param:
+             name, is_str, value, _ = open_param
+             if is_str == "true":
+-                params[name] = value
+-            else:
++                params.setdefault(name, value)
++            elif name not in params:
+                 with contextlib.suppress(json.JSONDecodeError, ValueError):
+                     params[name] = json.loads(value)
++    elif open_param := _match_open_param(
++        raw_args, last_end, partial_param_re, param_start
++    ):
++        name, is_str, value, _ = open_param
++        if name not in params:
++            if is_str != "true":
++                with contextlib.suppress(json.JSONDecodeError, ValueError):
++                    value = json.loads(value)
++            params[name] = value
+ 
+     return json.dumps(params, ensure_ascii=False)
+ 
+@@ -152,6 +161,7 @@ def _dsml_arg_value_extender(
+     partial_param_re: re.Pattern = _PARTIAL_PARAM_RE,
+     param_start: str = DSML_PARAM_START,
+     param_close: str = DSML_PARAM_CLOSE,
++    extra_stop_tags: tuple[str, ...] = (),
+ ) -> ArgValueExtender | None:
+     # ``arg_structural_chars`` skips every delta without ``>``, so a long
+     # string value would wait for its closing tag. Extend the open trailing
+@@ -171,17 +181,20 @@ def _dsml_arg_value_extender(
+     name, is_str, value, held_back = open_param
+     if name in names or held_back:
+         return None
++    if any(tag in value for tag in extra_stop_tags):
++        return None
+     streams = is_str == "true"
+     if not streams and not _cannot_start_json(value):
+         return None
+ 
+-    keep = max(len(param_start), len(param_close)) - 1
++    stop_tags = (param_start, param_close, *extra_stop_tags)
++    keep = max(len(tag) for tag in stop_tags) - 1
+     tail = raw_args[-keep:]
+ 
+     def extend(delta: str) -> str | None:
+         nonlocal tail
+         text = tail + delta
+-        if param_start in text or param_close in text:
++        if any(tag in text for tag in stop_tags):
+             return None
+         tail = text[-keep:]
+         if not streams:
+@@ -277,9 +290,26 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
+                 ParserState.TOOL_NAME,
+                 (EventType.TOOL_CALL_START,),
+             ),
++            # A malformed `<｜DSML｜ calls>...</｜DSML｜ calls>` block with no
++            # invoke exits back to CONTENT so non-whitespace inner text is
++            # preserved instead of silently dropped (#62051).
++            (ParserState.TOOL_PREAMBLE, "TOOL_END"): Transition(
++                ParserState.CONTENT,
++                (),
++            ),
++            # DeepSeek V4/V4.1 can intermittently omit or corrupt the outer
++            # DSML wrapper while still emitting a complete invoke. Hold this
++            # recovery path until the function name is complete and verify that
++            # the request actually declared it.
++            (ParserState.REASONING, "INVOKE_PREFIX"): Transition(
++                ParserState.TOOL_NAME,
++                (EventType.REASONING_END, EventType.TOOL_CALL_START),
++                provisional_tool_call=True,
++            ),
+             (ParserState.CONTENT, "INVOKE_PREFIX"): Transition(
+                 ParserState.TOOL_NAME,
+                 (EventType.TOOL_CALL_START,),
++                provisional_tool_call=True,
+             ),
+             (ParserState.TOOL_NAME, "INVOKE_NAME_END"): Transition(
+                 ParserState.TOOL_ARGS,
+@@ -288,6 +318,7 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
+             (ParserState.TOOL_ARGS, "INVOKE_END"): Transition(
+                 ParserState.TOOL_BETWEEN,
+                 (EventType.TOOL_CALL_END,),
++                commit_provisional_tool_call=True,
+             ),
+             (ParserState.TOOL_ARGS, "TOOL_END"): Transition(
+                 ParserState.TOOL_BETWEEN,
+@@ -346,6 +377,22 @@ class DeepSeekV4Parser(ParserEngine):
+             **kwargs,
+         )
+         self._arg_converter = self._convert_args
++        self._recovery_request_tools: list[Tool] = list(tools or [])
++        self._recovery_suppressed = False
++        self._engine.recovery_tool_name_validator = self._can_recover_tool_name
++
++    def _check_skip_tool_parsing(self, request) -> None:
++        super()._check_skip_tool_parsing(request)
++        self._recovery_request_tools = list(getattr(request, "tools", None) or [])
++        self._recovery_suppressed = getattr(request, "tool_choice", None) == "none"
++
++    def _can_recover_tool_name(self, name: str) -> bool:
++        return bool(
++            name
++            and self._recovery_request_tools
++            and not self._recovery_suppressed
++            and find_tool_name(self._recovery_request_tools, name)
++        )
+ 
+     def _convert_args(self, raw_args: str, partial: bool) -> str:
+         converter = self.parser_engine_config.arg_converter
+diff --git a/vllm/parser/deepseek_v41.py b/vllm/parser/deepseek_v41.py
+index d2d8d5f..ae18dee 100644
+--- a/vllm/parser/deepseek_v41.py
++++ b/vllm/parser/deepseek_v41.py
+@@ -3,23 +3,46 @@
+ """DeepSeek V4.1 reasoning and spaced DSML tool calls."""
+ 
+ import functools
++import json
+ from dataclasses import replace
+ 
++import regex as re
++
+ from vllm.parser.deepseek_v4 import (
+     DeepSeekV4Parser,
+     _dsml_arg_converter,
+     _dsml_arg_value_extender,
+     _param_patterns,
++    _unwrap_wrapper_args,
+     deepseek_v4_config,
+ )
+ from vllm.parser.engine.parser_engine_config import ParserEngineConfig
++from vllm.tool_parsers.utils import find_tool_properties
+ 
+ DSML_TOOL_START = "<｜DSML｜ calls>"
+-# V4's ``tool_calls`` wrapper name with V4.1's spacing (#62051).
+-DSML_TOOL_START_VARIANTS: tuple[str, ...] = ("<｜DSML｜ tool_calls>",)
++# V4's ``tool_calls`` wrapper name with V4.1's spacing (#62051), plus near-miss
++# spellings observed near the context limit.
++DSML_TOOL_START_VARIANTS: tuple[str, ...] = (
++    "<｜DSML｜ tool_calls>",
++    "<｜DSML｜calls>",
++    "<｜DSML｜_calls>",
++)
+ DSML_TOOL_END = "</｜DSML｜ calls>"
++DSML_TOOL_END_VARIANTS: tuple[str, ...] = (
++    "</｜DSML｜calls>",
++    "</｜DSML｜_calls>",
++    "</calls>",
++    "</function_calls>",
++)
+ DSML_INVOKE_PREFIX = '<｜DSML｜ invoke name="'
++# Hybrid Anthropic-XML and fused-parameter openers; gated by provisional
++# recovery + declared tool-name validation / parameter-based headless inference.
++DSML_INVOKE_PREFIX_VARIANTS: tuple[str, ...] = (
++    '<invoke name="',
++    '<parameter name="',
++)
+ DSML_INVOKE_END = "</｜DSML｜ invoke>"
++DSML_INVOKE_END_VARIANTS: tuple[str, ...] = ("</invoke>",)
+ DSML_PARAM_START = "<｜DSML｜ parameter"
+ DSML_PARAM_CLOSE = "</｜DSML｜ parameter>"
+ # Turn markers, so a prompt-closed reasoning block is only honored in the
+@@ -28,6 +51,165 @@ DEEPSEEK_TURN_BOUNDARY_TOKENS = frozenset({"<｜User｜>", "<｜Assistant｜>"})
+ 
+ _PARAM_RE, _PARTIAL_PARAM_RE = _param_patterns(DSML_PARAM_START, DSML_PARAM_CLOSE)
+ 
++# Tolerant parameter matchers used only on a call that already tripped the
++# hybrid-idiom detector. They accept a DSML, plain, or mixed open/close and an
++# optional ``string="…"`` type hint (plain tags omit it).
++_HEAL_OPEN = re.compile(
++    r'<(?:｜DSML｜ )?parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?\s*>',
++    re.DOTALL,
++)
++_HEAL_CLOSE = re.compile(r"</(?:｜DSML｜ )?parameter>")
++_HEAL_INVOKE_CLOSE = re.compile(r"</(?:｜DSML｜ )?(?:invoke|calls|function_calls)>")
++# A plain (non-DSML) ``<parameter …>``/``<invoke …>`` open or plain
++# ``</parameter>`` close is the signature of the hybrid idiom. The negative
++# lookahead keeps a well-formed DSML open (``<｜DSML｜ parameter …>``) from
++# matching.
++_HEAL_PLAIN_OPEN = re.compile(r'<(?!｜DSML｜ )(?:parameter|invoke)\s+name="')
++_HEAL_PLAIN_CLOSE = re.compile(r"</parameter>")
++
++
++def _needs_heal(raw_args: str) -> bool:
++    """Does this argument blob carry the plain/hybrid tool-call idiom?
++
++    Well-formed DSML arguments never match, so a correct call keeps the exact
++    existing conversion path.
++    """
++    if _HEAL_PLAIN_OPEN.search(raw_args) or _HEAL_PLAIN_CLOSE.search(raw_args):
++        return True
++    # A leading value with no open before its close is the fused-invoke case
++    # (``<parameter name="bash">COMMAND</…parameter>``): the opener was
++    # consumed as the tool name, leaving the command as a bare leading value.
++    first_open = _HEAL_OPEN.search(raw_args)
++    first_close = _HEAL_CLOSE.search(raw_args)
++    if (
++        first_close is not None
++        and (first_open is None or first_close.start() < first_open.start())
++        and raw_args[: first_close.start()].strip()
++    ):
++        return True
++    return False
++
++
++def _iter_tool_meta(tools):
++    """Yield ``(name, properties, required)`` for each tool, across shapes."""
++    for tool in tools or []:
++        if isinstance(tool, dict):
++            fn = tool.get("function") or tool
++            tname = fn.get("name")
++            params = fn.get("parameters")
++        else:
++            fn = getattr(tool, "function", None)
++            if fn is not None:
++                tname = getattr(fn, "name", None)
++                params = getattr(fn, "parameters", None)
++            else:
++                tname = getattr(tool, "name", None)
++                params = getattr(tool, "parameters", None)
++        if not tname or not isinstance(params, dict):
++            continue
++        yield tname, (params.get("properties") or {}), list(params.get("required") or [])
++
++
++def _infer_tool_from_params(raw_args: str, tools) -> str | None:
++    """Infer the tool of a headless call from its parameter names.
++
++    The model sometimes drops the invoke opener and the tool name entirely and
++    emits only ``<parameter …>`` tags. Return the single declared tool whose
++    properties cover every parsed parameter name, or None when nothing matches
++    uniquely.
++    """
++    names = {m.group(1) for m in _HEAL_OPEN.finditer(raw_args)}
++    if not names:
++        return None
++    candidates = [
++        tname
++        for tname, props, _required in _iter_tool_meta(tools)
++        if props and names <= set(props)
++    ]
++    if len(candidates) == 1:
++        return candidates[0]
++    return None
++
++
++def _tool_parameters(tools, name: str | None):
++    """Return ``(properties, required)`` for ``name`` across tool shapes."""
++    props = (find_tool_properties(tools, name) or {}) if name else {}
++    required: list = []
++    if name:
++        for tname, _props, req in _iter_tool_meta(tools):
++            if tname == name:
++                required = req
++                break
++    return props, required
++
++
++def _primary_param(props: dict, required: list) -> str | None:
++    """The parameter a bare leading value belongs to (the fused-invoke case)."""
++    for n in required:
++        p = props.get(n)
++        if isinstance(p, dict) and p.get("type") in (None, "string"):
++            return n
++    for n in required:
++        if n in props:
++            return n
++    for n, p in props.items():
++        if isinstance(p, dict) and p.get("type") == "string":
++            return n
++    if props:
++        return next(iter(props))
++    return required[0] if required else None
++
++
++def _healed_value(name: str, is_str: str | None, value: str, props: dict):
++    if is_str == "true":
++        return value
++    if is_str == "false":
++        try:
++            return json.loads(value)
++        except (json.JSONDecodeError, ValueError):
++            return value
++    # Plain tag with no type hint: trust the schema, else parse heuristically.
++    prop = props.get(name) if isinstance(props, dict) else None
++    if isinstance(prop, dict) and prop.get("type") == "string":
++        return value
++    try:
++        return json.loads(value)
++    except (json.JSONDecodeError, ValueError):
++        return value
++
++
++def _heal_v41_params(raw_args: str, tools, func_name: str | None) -> str:
++    """Parse a DSML/plain/hybrid argument blob into a JSON object string."""
++    props, required = _tool_parameters(tools, func_name)
++    params: dict[str, object] = {}
++
++    opens = list(_HEAL_OPEN.finditer(raw_args))
++    closes = list(_HEAL_CLOSE.finditer(raw_args))
++    open_starts = [m.start() for m in opens]
++    close_starts = [m.start() for m in closes]
++
++    first_open = open_starts[0] if open_starts else len(raw_args)
++    lead_close = next((s for s in close_starts if s < first_open), None)
++    if lead_close is not None:
++        lead = raw_args[:lead_close].strip()
++        if lead:
++            primary = _primary_param(props, required)
++            if primary:
++                params[primary] = _healed_value(primary, None, lead, props)
++
++    for m in opens:
++        name, is_str = m.group(1), m.group(2)
++        vstart = m.end()
++        ends = [s for s in close_starts if s >= vstart]
++        ends += [s for s in open_starts if s > m.start()]
++        ic = _HEAL_INVOKE_CLOSE.search(raw_args, vstart)
++        if ic:
++            ends.append(ic.start())
++        vend = min(ends) if ends else len(raw_args)
++        params[name] = _healed_value(name, is_str, raw_args[vstart:vend], props)
++
++    return json.dumps(params, ensure_ascii=False)
++
+ 
+ @functools.cache
+ def deepseek_v41_config(thinking: bool = False) -> ParserEngineConfig:
+@@ -47,9 +229,12 @@ def deepseek_v41_config(thinking: bool = False) -> ParserEngineConfig:
+         terminals={
+             **config.terminals,
+             **terminal_overrides,
+-            # terminal_overrides keeps a single TOOL_START spelling because
+-            # token_id_terminals below reuses it; add the variants only here.
++            # terminal_overrides keeps canonical single-token spellings for
++            # token_id_terminals; add lenient/hybrid text variants only here.
+             "TOOL_START": (DSML_TOOL_START, *DSML_TOOL_START_VARIANTS),
++            "TOOL_END": (DSML_TOOL_END, *DSML_TOOL_END_VARIANTS),
++            "INVOKE_PREFIX": (DSML_INVOKE_PREFIX, *DSML_INVOKE_PREFIX_VARIANTS),
++            "INVOKE_END": (DSML_INVOKE_END, *DSML_INVOKE_END_VARIANTS),
+         },
+         token_id_terminals={
+             key: terminal_overrides.get(key, value)
+@@ -67,9 +252,45 @@ def deepseek_v41_config(thinking: bool = False) -> ParserEngineConfig:
+             partial_param_re=_PARTIAL_PARAM_RE,
+             param_start=DSML_PARAM_START,
+             param_close=DSML_PARAM_CLOSE,
++            extra_stop_tags=("</parameter>",),
+         ),
+     )
+ 
+ 
+ class DeepSeekV41Parser(DeepSeekV4Parser):
+     parser_config = staticmethod(deepseek_v41_config)
++
++    def __init__(self, tokenizer, tools=None, **kwargs) -> None:
++        super().__init__(tokenizer, tools, **kwargs)
++        # Recover headless tool calls: blocks the model emits with no invoke
++        # opener and no tool name, only parameters. The tool is inferred from
++        # the parameters, checked at commit so an unidentifiable block is
++        # restored as text, and set as the call's name by _try_extract_name.
++        self._engine.recovery_headless_enabled = True
++        self._engine.recovery_headless_tool_inferrer = self._infer_headless_tool
++
++    def _infer_headless_tool(self, raw_args: str) -> str | None:
++        if self._recovery_suppressed or not self._recovery_request_tools:
++            return None
++        return _infer_tool_from_params(raw_args, self._recovery_request_tools)
++
++    def _try_extract_name(self, idx: int) -> str | None:
++        name = super()._try_extract_name(idx)
++        if name:
++            return name
++        return self._infer_headless_tool(self._tool_slots[idx].args)
++
++    def _convert_args(self, raw_args: str, partial: bool) -> str:
++        # A well-formed DSML call keeps the exact base conversion path; only a
++        # blob carrying the plain/hybrid idiom is healed, with the tool schema
++        # supplying the parameter that a fused invoke's value belongs to and
++        # the types that plain tags omit.
++        if not _needs_heal(raw_args):
++            return super()._convert_args(raw_args, partial)
++        func_name = next(
++            (s.name for s in self._tool_slots if s.args == raw_args and s.name), None
++        )
++        if not func_name:
++            func_name = self._infer_headless_tool(raw_args)
++        healed = _heal_v41_params(raw_args, self._tools, func_name)
++        return _unwrap_wrapper_args(healed, self._tools, func_name)
+diff --git a/vllm/parser/engine/events.py b/vllm/parser/engine/events.py
+index 08eaf2d..f2fa0ba 100644
+--- a/vllm/parser/engine/events.py
++++ b/vllm/parser/engine/events.py
+@@ -25,3 +25,4 @@ class SemanticEvent:
+     value: str = ""
+     tool_index: int = -1
+     token_count: int = 0
++    truncated: bool = False
+diff --git a/vllm/parser/engine/parser_engine.py b/vllm/parser/engine/parser_engine.py
+index e293fe1..6a58df4 100644
+--- a/vllm/parser/engine/parser_engine.py
++++ b/vllm/parser/engine/parser_engine.py
+@@ -69,6 +69,8 @@ class ToolCallSlot:
+         "_streamed_joined",
+         "extend_open_value",
+         "open_value_streams",
++        "open_value_may_be_null",
++        "truncated",
+         "_name_window",
+         "_name_parts_seen",
+         "_json_name",
+@@ -80,11 +82,13 @@ class ToolCallSlot:
+         self._args_parts: list[str] = []
+         self._args_joined: str | None = ""
+         self.name_sent: bool = False
+-        self.string_keys: set[str] | None = None
++        self.string_keys: dict[str, bool] | None = None
+         self._streamed_parts: list[str] = []
+         self._streamed_joined: str | None = ""
+         self.extend_open_value: ArgValueExtender | None = None
+         self.open_value_streams: bool = False
++        self.open_value_may_be_null: bool = False
++        self.truncated: bool = False
+         self._name_window = ""
+         self._name_parts_seen = 0
+         self._json_name: str | None = None
+@@ -390,8 +394,8 @@ class ParserEngine(Parser):
+ 
+     @staticmethod
+     def _safe_arg_prefix(
+-        json_str: str, string_keys: set[str] | None = None
+-    ) -> tuple[str, bool]:
++        json_str: str, string_keys: dict[str, bool] | None = None
++    ) -> tuple[str, bool, bool]:
+         """Return the prefix of *json_str* up to the last top-level value.
+ 
+         Middle values (followed by a comma) are stable across streaming
+@@ -400,12 +404,14 @@ class ParserEngine(Parser):
+         ticks, which would violate the `startswith(prev)` prefix invariant.
+         String values for keys in `string_keys` are prefix-stable, so stream
+         their unterminated content instead of buffering long arguments until
+-        the closing tag arrives.
++        the closing tag arrives.  A nullable key (mapped to `True`) is held
++        while its value can still become `null`.
+ 
+         Also returns whether the returned prefix stops inside that trailing
+         string, so streamed text may be appended to it.  This holds even when
+         *json_str* closes the string: converters serialise an open raw value
+-        as a closed JSON string.
++        as a closed JSON string.  The last element reports that a nullable
++        value was held, so the next delta should reconvert it.
+         """
+         last_colon = -1
+         last_key: str | None = None
+@@ -438,15 +444,22 @@ class ParserEngine(Parser):
+                 last_key = pending_key
+                 pending_key = None
+         if last_colon < 0:
+-            return "", False
++            return "", False, False
+         end = last_colon + 1
+         while end < len(json_str) and json_str[end] in (" ", "\t", "\n", "\r"):
+             end += 1
++        nullable = (
++            string_keys is not None
++            and last_key is not None
++            and string_keys.get(last_key, False)
++        )
+         if end >= len(json_str) or json_str[end] != '"':
+-            return json_str[:end], False
++            # A nullable value coerced to `null` may still grow into a string.
++            return json_str[:end], False, nullable and json_str.startswith("null", end)
+         if string_keys is not None and last_key not in string_keys:
+-            return json_str[:end], False
++            return json_str[:end], False, False
+ 
++        close = len(json_str)
+         escape = False
+         for i in range(end + 1, len(json_str)):
+             c = json_str[i]
+@@ -457,25 +470,36 @@ class ParserEngine(Parser):
+                 escape = True
+                 continue
+             if c == '"':
+-                return json_str[:i], True
+-        return json_str, True
++                close = i
++                break
++        if nullable:
++            try:
++                value = json.loads(json_str[end:close] + '"')
++            except json.JSONDecodeError:
++                value = None
++            if value is not None and "null".startswith(value.strip(" \t\n\r").lower()):
++                return json_str[:end], False, True
++        return json_str[:close], True, False
+ 
+     @staticmethod
+-    def _streamable_string_keys(properties: dict) -> set[str] | None:
+-        """Return keys whose trailing string values can safely stream.
++    def _streamable_string_keys(properties: dict) -> dict[str, bool] | None:
++        """Map keys whose trailing string values can stream to nullability.
+ 
+         `None` means there is no schema, so all string values keep their
+         JSON representation as strings.  With a schema, only fields that can
+         remain strings are safe to emit before the value is closed; fields
+-        coerced to bool/number/null/object/array may serialize differently.
++        coerced to bool/number/object/array may serialize differently.  A
++        nullable string only becomes `null` for the text `null`, so it maps
++        to `True` and streams once its value cannot be that.
+         """
+         if not properties:
+             return None
+ 
+-        streamable: set[str] = set()
++        streamable: dict[str, bool] = {}
+         for key, schema in properties.items():
+-            if set(extract_types_from_schema(schema)) == {"string"}:
+-                streamable.add(key)
++            types = set(extract_types_from_schema(schema))
++            if types in ({"string"}, {"string", "null"}):
++                streamable[key] = "null" in types
+         return streamable
+ 
+     def _fix_arg_types(self, args_json: str, func_name: str) -> str:
+@@ -1068,8 +1092,8 @@ class ParserEngine(Parser):
+         if idx >= len(self._tool_slots):
+             return
+ 
+-        remaining = self._flush_arg_converter(idx) if self._emit_arg_deltas else None
+         slot = self._tool_slots[idx]
++        slot.truncated = slot.truncated or event.truncated
+ 
+         if not slot.name_sent:
+             name = slot.name or self._try_extract_name(idx) or ""
+@@ -1080,6 +1104,11 @@ class ParserEngine(Parser):
+                     find_tool_properties(self._tools, name)
+                 )
+                 self._ensure_tool_id(slot, name)
++                remaining = (
++                    self._flush_arg_converter(idx, partial=slot.truncated)
++                    if self._emit_arg_deltas
++                    else None
++                )
+                 deltas.append(
+                     DeltaToolCall(
+                         index=idx,
+@@ -1091,9 +1120,14 @@ class ParserEngine(Parser):
+                         ),
+                     )
+                 )
+-                remaining = None
++            return
+ 
+-        if remaining and slot.name_sent:
++        remaining = (
++            self._flush_arg_converter(idx, partial=slot.truncated)
++            if self._emit_arg_deltas
++            else None
++        )
++        if remaining:
+             deltas.append(
+                 DeltaToolCall(
+                     index=idx,
+@@ -1160,7 +1194,11 @@ class ParserEngine(Parser):
+                 slot.append_streamed(diff)
+                 return diff
+             slot.extend_open_value = None
+-        elif structural is not None and structural.isdisjoint(raw_delta):
++        elif (
++            structural is not None
++            and not slot.open_value_may_be_null
++            and structural.isdisjoint(raw_delta)
++        ):
+             return None
+ 
+         try:
+@@ -1177,7 +1215,10 @@ class ParserEngine(Parser):
+             current_json = self._fix_arg_types(current_json, slot.name)
+ 
+         prev = slot.streamed_json
+-        safe_json, value_streams = self._safe_arg_prefix(current_json, slot.string_keys)
++        safe_json, value_streams, may_be_null = self._safe_arg_prefix(
++            current_json, slot.string_keys
++        )
++        slot.open_value_may_be_null = may_be_null
+ 
+         if not safe_json:
+             self._hold_open_value(slot)
+@@ -1191,34 +1232,136 @@ class ParserEngine(Parser):
+             return None
+ 
+         slot.streamed_json = safe_json
+-        if self._arg_value_extender is not None:
++        if self._arg_value_extender is not None and not may_be_null:
+             # Deltas that only extend the open value skip the conversion above.
+             slot.extend_open_value = self._arg_value_extender(slot.args)
+             slot.open_value_streams = value_streams
+         return safe_json[len(prev) :] or None
+ 
+-    def _flush_arg_converter(self, idx: int) -> str | None:
++    @staticmethod
++    def _reconcile_streamed_json(prev: str, final_json: str | None) -> str | None:
++        """Build a valid JSON suffix closing *prev* and applying *final_json*.
++
++        When a streamed prefix diverges from *final_json* (for instance, a
++        repeated parameter key overwrote an already-streamed value, or hybrid
++        tag healing rewrote a value on flush), emitting nothing would leave the
++        client with unclosed, syntactically invalid JSON. Instead, close the
++        open token in *prev* and append any updated or missing top-level keys
++        from *final_json* so standard JSON parsers (last-write-wins) decode the
++        exact final object.
++        """
++        if not prev:
++            return final_json or None
++        try:
++            json.loads(prev)
++            return None
++        except (json.JSONDecodeError, ValueError):
++            pass
++
++        final_obj: dict[str, object] = {}
++        if final_json:
++            try:
++                parsed_final = json.loads(final_json)
++                if isinstance(parsed_final, dict):
++                    final_obj = parsed_final
++            except (json.JSONDecodeError, ValueError):
++                pass
++
++        in_string = False
++        escape = False
++        depth = 0
++        string_start = -1
++        pending_key: str | None = None
++        last_key: str | None = None
++        expecting_value = False
++        for i, c in enumerate(prev):
++            if escape:
++                escape = False
++                continue
++            if in_string:
++                if c == "\\":
++                    escape = True
++                elif c == '"':
++                    in_string = False
++                    if depth == 1 and string_start >= 0:
++                        pending_key = prev[string_start + 1 : i]
++                continue
++            if c == '"':
++                in_string = True
++                string_start = i
++                if expecting_value:
++                    expecting_value = False
++            elif c in ("{", "["):
++                depth += 1
++                if expecting_value:
++                    expecting_value = False
++            elif c in ("}", "]"):
++                depth -= 1
++            elif c == ":" and depth == 1:
++                last_key = pending_key
++                pending_key = None
++                expecting_value = True
++            elif c not in (" ", "\t", "\n", "\r") and expecting_value:
++                expecting_value = False
++
++        close_tail = ""
++        if in_string:
++            close_tail = '\\"' if escape else '"'
++        elif expecting_value:
++            if last_key is not None and last_key in final_obj:
++                close_tail = json.dumps(final_obj[last_key], ensure_ascii=False)
++            else:
++                close_tail = "null"
++
++        try:
++            prefix_obj = json.loads(prev + close_tail + "}")
++        except (json.JSONDecodeError, ValueError):
++            return None
++        if not isinstance(prefix_obj, dict):
++            return None
++
++        extra_parts: list[str] = []
++        for k, v in final_obj.items():
++            if k not in prefix_obj or prefix_obj[k] != v:
++                extra_parts.append(
++                    f", {json.dumps(k, ensure_ascii=False)}: "
++                    f"{json.dumps(v, ensure_ascii=False)}"
++                )
++
++        suffix = close_tail + "".join(extra_parts) + "}"
++        try:
++            json.loads(prev + suffix)
++        except (json.JSONDecodeError, ValueError):
++            return None
++        return suffix
++
++    def _flush_arg_converter(self, idx: int, *, partial: bool = False) -> str | None:
+         converter = self._arg_converter
+         if converter is None:
+             return None
+ 
+         slot = self._tool_slots[idx]
+         try:
+-            final_json = converter(slot.args, False)
++            final_json = converter(slot.args, partial)
+         except (json.JSONDecodeError, ValueError, TypeError):
+             logger.debug("arg converter failed (flush): %s", slot.args[:80])
+-            return None
++            final_json = None
+ 
+         if final_json:
+             final_json = self._fix_arg_types(final_json, slot.name)
+ 
+         prev = slot.streamed_json
+-        if final_json and len(final_json) > len(prev):
+-            if prev and not final_json.startswith(prev):
+-                return None
+-            diff = final_json[len(prev) :]
+-            slot.streamed_json = final_json
+-            return diff
++        if final_json and final_json.startswith(prev):
++            if len(final_json) > len(prev):
++                diff = final_json[len(prev) :]
++                slot.streamed_json = final_json
++                return diff
++            return None
++        if prev:
++            suffix = self._reconcile_streamed_json(prev, final_json)
++            if suffix is not None:
++                slot.streamed_json = prev + suffix
++                return suffix
+         return None
+ 
+     _NAME_RE = re.compile(r'"name"\s*:\s*"([^"]*)"')
+@@ -1251,7 +1394,7 @@ class ParserEngine(Parser):
+                 converter = self._arg_converter
+                 if converter is not None:
+                     try:
+-                        args_json = converter(raw_body, False)
++                        args_json = converter(raw_body, slot.truncated)
+                     except (json.JSONDecodeError, ValueError, TypeError):
+                         logger.debug(
+                             "arg converter failed (extract): %s", raw_body[:80]
+diff --git a/vllm/parser/engine/parser_engine_config.py b/vllm/parser/engine/parser_engine_config.py
+index 4228a4d..67ffe58 100644
+--- a/vllm/parser/engine/parser_engine_config.py
++++ b/vllm/parser/engine/parser_engine_config.py
+@@ -54,6 +54,14 @@ class Transition:
+     next_state: ParserState
+     events: tuple[EventType, ...] = field(default_factory=tuple)
+     skip_in_token_id_mode: bool = False
++    # Treat this transition as a provisional tool-call recovery path. The
++    # engine buffers its semantic events, validates the completed tool name
++    # through a parser-supplied callback, and commits only after the call ends.
++    provisional_tool_call: bool = False
++    # Commit a buffered provisional call at this transition. Recovery paths
++    # that leave tool arguments through any other transition are restored as
++    # ordinary text.
++    commit_provisional_tool_call: bool = False
+ 
+ 
+ @dataclass(frozen=True)
+diff --git a/vllm/parser/engine/streaming_parser_engine.py b/vllm/parser/engine/streaming_parser_engine.py
+index c697028..12b59df 100644
+--- a/vllm/parser/engine/streaming_parser_engine.py
++++ b/vllm/parser/engine/streaming_parser_engine.py
+@@ -5,7 +5,7 @@ incremental lexing, and state-machine-driven semantic event emission."""
+ 
+ from __future__ import annotations
+ 
+-from collections.abc import Sequence
++from collections.abc import Callable, Sequence
+ from dataclasses import dataclass
+ 
+ from vllm.parser.engine.events import EventType, SemanticEvent
+@@ -164,6 +164,19 @@ class StreamingParserEngine:
+             for (state, terminal), tr in config.transitions.items()
+             if state in self._TOOL_STATES and tr.next_state not in self._TOOL_STATES
+         )
++        # Upstream DeepSeek V4 keeps (TOOL_BETWEEN, TOOL_END) -> TOOL_BETWEEN;
++        # include those silent outer closers so provisional recovery swallows
++        # a stray closing wrapper after returning to CONTENT.
++        self._recovery_outer_closers: frozenset[str] = (
++            self._tool_exit_terminals
++            | frozenset(
++                terminal
++                for (state, terminal), tr in config.transitions.items()
++                if state == ParserState.TOOL_BETWEEN
++                and tr.next_state == ParserState.TOOL_BETWEEN
++                and not tr.events
++            )
++        )
+ 
+         self._reasoning_markup_terminals: frozenset[str] = (
+             self._compute_reasoning_markup_terminals()
+@@ -171,6 +184,11 @@ class StreamingParserEngine:
+ 
+         self.skip_tool_parsing = False
+         self.skip_reasoning_parsing = False
++        # Optional parser-owned callbacks for provisional tool-call recovery
++        # (survive reset across requests on the same parser instance).
++        self.recovery_tool_name_validator: Callable[[str], bool] | None = None
++        self.recovery_headless_enabled: bool = False
++        self.recovery_headless_tool_inferrer: Callable[[str], str | None] | None = None
+         self.reset(initial_state=initial_state)
+ 
+     @property
+@@ -219,7 +237,18 @@ class StreamingParserEngine:
+         self._lexer.reset()
+         self._message_header_buffer = ""
+         self._message_header_token_count = 0
++        self._preamble_buffer = ""
++        self._preamble_token_count = 0
+         self._in_skipped_tool_span = False
++        self._recovery_hold_active = False
++        self._recovery_hold_events: list[SemanticEvent] = []
++        self._recovery_hold_raw = ""
++        self._recovery_hold_token_count = 0
++        self._recovery_hold_name = ""
++        self._recovery_prior_state = self.state
++        self._recovery_prior_tool_index = -1
++        self._recovery_outer_closer_pending = False
++        self._recovery_headless = False
+         self._reset_args_state()
+         self._reset_json_collection_state()
+ 
+@@ -298,6 +327,9 @@ class StreamingParserEngine:
+ 
+         events.extend(self._process_lex_tokens(self._lexer.flush()))
+ 
++        if self._recovery_hold_active:
++            events.extend(self._abort_recovery_hold())
++
+         if self._args_buffer:
+             events.append(
+                 SemanticEvent(
+@@ -315,6 +347,18 @@ class StreamingParserEngine:
+             ParserState.TOOL_NAME,
+             ParserState.TOOL_BETWEEN,
+         ):
++            if self.state == ParserState.TOOL_PREAMBLE and self._preamble_buffer:
++                if self._preamble_buffer.strip():
++                    events.append(
++                        SemanticEvent(
++                            EventType.TEXT_CHUNK,
++                            value=self._preamble_buffer,
++                            tool_index=self.tool_index,
++                            token_count=self._preamble_token_count,
++                        )
++                    )
++                self._preamble_buffer = ""
++                self._preamble_token_count = 0
+             # In collection mode a closed element has already emitted its
+             # TOOL_CALL_END; only a truncated (still-open) element needs one.
+             end_open_call = (
+@@ -327,6 +371,7 @@ class StreamingParserEngine:
+                     SemanticEvent(
+                         EventType.TOOL_CALL_END,
+                         tool_index=self.tool_index,
++                        truncated=True,
+                     )
+                 )
+             self.state = ParserState.CONTENT
+@@ -413,12 +458,30 @@ class StreamingParserEngine:
+     def _on_terminal(
+         self, terminal: str, value: str, token_count: int = 0
+     ) -> list[SemanticEvent]:
++        if (
++            self._recovery_outer_closer_pending
++            and self.state == ParserState.CONTENT
++            and terminal in self._recovery_outer_closers
++        ):
++            self._recovery_outer_closer_pending = False
++            return []
++
+         key = (self.state, terminal)
+         transition = self.config.transitions.get(key)
+ 
+         if transition is None:
++            # DROP_TERMINAL must never enter provisional recovery buffers.
+             if self._has_drops and terminal == DROP_TERMINAL:
+                 return []
++            if self._recovery_hold_active and self.state == ParserState.TOOL_NAME:
++                events = self._abort_recovery_hold()
++                events.extend(self._on_terminal(terminal, value, token_count))
++                return events
++            if self._recovery_hold_active and self.state == ParserState.TOOL_ARGS:
++                # DSML parameter closers are terminals with no state transition.
++                # During recovery they remain part of the candidate invoke and
++                # must stay buffered as arguments.
++                return self._emit_for_state(value, token_count)
+             # The projected skip state may not define the wrapper closer.
+             if self.skip_tool_parsing and terminal in self._tool_exit_terminals:
+                 self._in_skipped_tool_span = False
+@@ -485,10 +548,24 @@ class StreamingParserEngine:
+         return self._apply_transition(transition, value, token_count)
+ 
+     def _emit_for_state(self, text: str, token_count: int = 0) -> list[SemanticEvent]:
++        if self._recovery_hold_active:
++            return self._hold_recovery_text(text, token_count)
++        return self._emit_for_state_now(text, token_count)
++
++    def _emit_for_state_now(
++        self, text: str, token_count: int = 0
++    ) -> list[SemanticEvent]:
+         if self.state == ParserState.MESSAGE_HEADER:
+             self._message_header_buffer += text
+             self._message_header_token_count += token_count
+             return []
++        if (
++            self.state == ParserState.TOOL_PREAMBLE
++            and ParserState.TOOL_PREAMBLE not in self.config.content_events
++        ):
++            self._preamble_buffer += text
++            self._preamble_token_count += token_count
++            return []
+         if self.state == ParserState.TOOL_ARGS:
+             if self.config.tool_call_body_collection is not None:
+                 return self._feed_json_collection_text(text)
+@@ -514,6 +591,23 @@ class StreamingParserEngine:
+             ]
+         return []
+ 
++    def _hold_recovery_text(
++        self, text: str, token_count: int = 0
++    ) -> list[SemanticEvent]:
++        self._recovery_hold_raw += text
++        self._recovery_hold_token_count += token_count
++
++        if self.state == ParserState.TOOL_NAME:
++            self._recovery_hold_name += text
++            # Tool names are expected to be compact. Avoid delaying an entire
++            # response if ordinary prose happens to quote an unterminated
++            # invoke marker.
++            if len(self._recovery_hold_name) > 256 or "\n" in self._recovery_hold_name:
++                return self._abort_recovery_hold()
++
++        self._recovery_hold_events.extend(self._emit_for_state_now(text, token_count))
++        return []
++
+     def _on_content(self, text: str, token_count: int = 0) -> list[SemanticEvent]:
+         if not text:
+             return []
+@@ -524,6 +618,121 @@ class StreamingParserEngine:
+         transition: Transition,
+         value: str,
+         token_count: int = 0,
++    ) -> list[SemanticEvent]:
++        if self._recovery_hold_active:
++            return self._advance_recovery_hold(transition, value, token_count)
++        if transition.provisional_tool_call:
++            if self.recovery_tool_name_validator is None:
++                return self._emit_for_state(value, token_count)
++            return self._begin_recovery_hold(transition, value, token_count)
++        if (
++            self._recovery_outer_closer_pending
++            and self.state == ParserState.CONTENT
++            and transition.next_state in self._TOOL_STATES
++        ):
++            self._recovery_outer_closer_pending = False
++        return self._run_transition(transition, value, token_count)
++
++    def _begin_recovery_hold(
++        self,
++        transition: Transition,
++        value: str,
++        token_count: int,
++    ) -> list[SemanticEvent]:
++        prior_state = self.state
++        prior_tool_index = self.tool_index
++        held_events = self._run_transition(transition, value, token_count)
++        self._recovery_hold_active = True
++        self._recovery_hold_events = held_events
++        self._recovery_hold_raw = value
++        self._recovery_hold_token_count = token_count
++        self._recovery_hold_name = ""
++        self._recovery_prior_state = prior_state
++        self._recovery_prior_tool_index = prior_tool_index
++        return []
++
++    def _advance_recovery_hold(
++        self,
++        transition: Transition,
++        value: str,
++        token_count: int,
++    ) -> list[SemanticEvent]:
++        self._recovery_hold_raw += value
++        self._recovery_hold_token_count += token_count
++
++        if self.state == ParserState.TOOL_NAME:
++            validator = self.recovery_tool_name_validator
++            if validator is None or not validator(self._recovery_hold_name):
++                if self.recovery_headless_enabled:
++                    return self._begin_headless_from_hold()
++                return self._abort_recovery_hold()
++            self._recovery_hold_events.extend(
++                self._run_transition(transition, value, token_count)
++            )
++            return []
++
++        if self.state == ParserState.TOOL_ARGS:
++            if not transition.commit_provisional_tool_call:
++                return self._abort_recovery_hold()
++            if self._recovery_headless:
++                inferrer = self.recovery_headless_tool_inferrer
++                if inferrer is None or inferrer(self._recovery_hold_raw) is None:
++                    # The parameters name no tool; restore the block as text
++                    # instead of committing a nameless call that would vanish.
++                    return self._abort_recovery_hold()
++            transition_events = self._run_transition(transition, value, token_count)
++            self._recovery_hold_events.extend(transition_events)
++            events = self._recovery_hold_events
++            self._clear_recovery_hold()
++            # A recovered invoke started outside a valid outer tool wrapper.
++            # Do not leave it in TOOL_BETWEEN: subsequent text is content, and
++            # a following bare invoke must enter the provisional path again.
++            self.state = ParserState.CONTENT
++            self._recovery_outer_closer_pending = True
++            return events
++
++        return self._abort_recovery_hold()
++
++    def _abort_recovery_hold(self) -> list[SemanticEvent]:
++        raw = self._recovery_hold_raw
++        token_count = self._recovery_hold_token_count
++        self.state = self._recovery_prior_state
++        self.tool_index = self._recovery_prior_tool_index
++        self._reset_args_state()
++        self._clear_recovery_hold()
++        return self._emit_for_state_now(raw, token_count)
++
++    def _begin_headless_from_hold(self) -> list[SemanticEvent]:
++        """Reinterpret a name-less provisional recovery as a headless call."""
++        self._recovery_hold_events = [
++            e for e in self._recovery_hold_events if e.type != EventType.TOOL_NAME
++        ]
++        self.state = ParserState.TOOL_ARGS
++        self._recovery_headless = True
++        self._recovery_hold_name = ""
++        if self._recovery_hold_raw:
++            self._recovery_hold_events.append(
++                SemanticEvent(
++                    EventType.ARG_VALUE_CHUNK,
++                    value=self._recovery_hold_raw,
++                    tool_index=self.tool_index,
++                )
++            )
++        return []
++
++    def _clear_recovery_hold(self) -> None:
++        self._recovery_hold_active = False
++        self._recovery_hold_events = []
++        self._recovery_hold_raw = ""
++        self._recovery_hold_token_count = 0
++        self._recovery_hold_name = ""
++        self._recovery_headless = False
++
++    def _run_transition(
++        self,
++        transition: Transition,
++        value: str,
++        token_count: int = 0,
+     ) -> list[SemanticEvent]:
+         events: list[SemanticEvent] = []
+         previous_state = self.state
+@@ -549,6 +758,23 @@ class StreamingParserEngine:
+             message_header_token_count = self._message_header_token_count
+             self._message_header_buffer = ""
+             self._message_header_token_count = 0
++        elif previous_state == ParserState.TOOL_PREAMBLE:
++            preamble_buf = self._preamble_buffer
++            preamble_toks = self._preamble_token_count
++            self._preamble_buffer = ""
++            self._preamble_token_count = 0
++            if (
++                transition.next_state == ParserState.CONTENT
++                and preamble_buf.strip()
++            ):
++                events.append(
++                    SemanticEvent(
++                        EventType.TEXT_CHUNK,
++                        value=preamble_buf,
++                        tool_index=self.tool_index,
++                        token_count=preamble_toks,
++                    )
++                )
+ 
+         self.state = transition.next_state
+ 
+diff --git a/vllm/platforms/interface.py b/vllm/platforms/interface.py
+index d0790b7..9986106 100644
+--- a/vllm/platforms/interface.py
++++ b/vllm/platforms/interface.py
+@@ -1695,6 +1695,18 @@ class Platform:
+                 continue
+             if hint := envs.removed_environment_variables.get(env):
+                 raise ValueError(f"{env} has been removed. {hint}")
++            if env in {
++                "VLLM_DETERMINISTIC_MOE_ALIGN",
++                "VLLM_ENGRAM_EXACT_PIN",
++            } or env.startswith(
++                (
++                    "VLLM_SPARSE_",
++                    "VLLM_INDEXER_",
++                    "VLLM_DSV4",
++                    "VLLM_MXFP8_",
++                )
++            ):
++                continue
+             if env.startswith("VLLM_") and env not in envs.environment_variables:
+                 if hard_fail:
+                     raise ValueError(
+diff --git a/vllm/tokenizers/deepseek_v41.py b/vllm/tokenizers/deepseek_v41.py
+index f04948c..034cc98 100644
+--- a/vllm/tokenizers/deepseek_v41.py
++++ b/vllm/tokenizers/deepseek_v41.py
+@@ -17,6 +17,7 @@ from vllm.renderers.chat_utils import ChatCompletionMessageParam
+ from .deepseek_v41_encoding import (
+     IMAGE_PLACEHOLDER,
+     REASONING_EFFORT_MAPPINGS,
++    _tool_name_for_encoding,
+     encode_messages,
+     parse_tool_call_arguments,
+ )
+@@ -135,9 +136,13 @@ def _normalize_messages(
+                 message["_tool_references"] = tool_references
+         elif content is not None:
+             message["content"] = text_escape(content)
+-        # Tool call names and arguments are plain text for every token.
++        # Tool call names, namespaces, and arguments are plain text for every token.
+         for tool_call in message.get("tool_calls") or []:
++            if tool_call.get("namespace") is not None:
++                tool_call["namespace"] = _escape_deep(tool_call["namespace"], escape)
+             function = tool_call["function"]
++            if function.get("namespace") is not None:
++                function["namespace"] = _escape_deep(function["namespace"], escape)
+             function["name"] = escape(function.get("name"))
+             # The same parsing as the encoder, so what it renders is escaped.
+             function["arguments"] = _escape_deep(
+@@ -159,7 +164,10 @@ def _tool_schema(tool: dict[str, Any]) -> dict[str, Any]:
+         for k, v in tool["function"].items()
+         if k != "defer_loading" and v is not None
+     }
+-    return {"type": "function", "function": function}
++    res: dict[str, Any] = {"type": "function", "function": function}
++    if tool.get("namespace") is not None:
++        res["namespace"] = tool["namespace"]
++    return res
+ 
+ 
+ def _add_updated_tool_schemas(
+@@ -167,7 +175,13 @@ def _add_updated_tool_schemas(
+ ) -> list[dict[str, Any]]:
+     """Like deepseek-recipe, follow each user turn whose tool results reference
+     tools with a system turn listing those tools' schemas, in reference order."""
+-    tools_by_name = {tool["function"]["name"]: tool for tool in tools or []}
++    tools_by_name: dict[str, dict[str, Any]] = {}
++    for tool in tools or []:
++        tools_by_name[tool["function"]["name"]] = tool
++        fn = dict(tool["function"])
++        if tool.get("namespace") is not None:
++            fn["namespace"] = tool["namespace"]
++        tools_by_name[_tool_name_for_encoding(fn)] = tool
+     result: list[dict[str, Any]] = []
+     referenced: list[dict[str, Any]] = []
+     for message, next_message in zip(conversation, [*conversation[1:], {}]):
+@@ -290,12 +304,17 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
+                 effort = None
+             if effort is None:
+                 effort = "high"
++            # The 1017 checkpoint dropped "xhigh" (low/high/max = 50/75/100).
++            # Keep accepting it from existing clients as the next level above
++            # the default instead of rejecting the request.
++            if effort == "xhigh":
++                effort = "max"
+             if not (
+                 (type(effort) is int and 1 <= effort <= 100)
+                 or (isinstance(effort, str) and effort in REASONING_EFFORT_MAPPINGS)
+             ):
+                 raise ValueError(
+-                    "DeepSeek V4.1 reasoning_effort must be low, high, xhigh, max, "
++                    "DeepSeek V4.1 reasoning_effort must be low, high, max, "
+                     "or an integer within [1, 100] in chat_template_kwargs"
+                 )
+ 
+diff --git a/vllm/tokenizers/deepseek_v41_encoding.py b/vllm/tokenizers/deepseek_v41_encoding.py
+index 7a0d12e..2bf34f1 100644
+--- a/vllm/tokenizers/deepseek_v41_encoding.py
++++ b/vllm/tokenizers/deepseek_v41_encoding.py
+@@ -7,7 +7,6 @@
+ Differences from the reference:
+ - `developer` messages are supported and render as user turns.
+ - Images arrive as placeholders; deepseek_v41.py flattens content first.
+-- Tool namespaces (`ns::name`) are not supported.
+ - A system message's `updated_tools` renders as deepseek-recipe's
+   "### Updated Tool Schemas" (tool search results).
+ 
+@@ -16,7 +15,7 @@ Message normalization and serving controls live in deepseek_v41.py.
+ 
+ import copy
+ import json
+-from typing import Any, Dict, List, Optional, Union
++from typing import Any, Dict, List, Optional, Tuple, Union
+ 
+ bos_token: str = "<｜begin▁of▁sentence｜>"
+ eos_token: str = "<｜end▁of▁sentence｜>"
+@@ -61,20 +60,81 @@ def to_json(value: Any) -> str:
+         return json.dumps(value, ensure_ascii=True)
+ 
+ 
++def _tool_namespace(tool, function):
++    outer = tool.get("namespace")
++    inner = function.get("namespace")
++    if outer is None:
++        return inner
++    if inner is not None and _namespace_name(outer) != _namespace_name(inner):
++        raise ValueError("Conflicting tool and function namespaces")
++    return outer
++
++
+ def tools_from_openai_format(tools):
+-    """Extract function definitions from OpenAI-format tool list."""
+-    return [tool["function"] for tool in tools]
++    """Extract function definitions with namespace-qualified names."""
++    functions = []
++    for tool in tools:
++        function = dict(tool["function"])
++        if tool.get("namespace") is not None:
++            function["namespace"] = _tool_namespace(tool, function)
++        function["name"] = _tool_name_for_encoding(function)
++        namespace = function.pop("namespace", None)
++        if isinstance(namespace, dict) and namespace.get("description"):
++            function["description"] = (
++                namespace["description"] + "\n" + (function.get("description") or "")
++            )
++        functions.append(function)
++    return functions
++
++
++def _split_tool_name(
++    name: str, namespace: Optional[str] = None
++) -> Tuple[Optional[str], str]:
++    """Split a qualified name and validate any explicit namespace."""
++    if not isinstance(name, str) or not name:
++        raise ValueError("Expected a nonempty tool name")
++    namespace = _namespace_name(namespace)
++    prefix, separator, bare_name = name.partition("::")
++    if separator:
++        if not prefix or not bare_name or "::" in bare_name:
++            raise ValueError(f"Invalid qualified tool name: {name}")
++        if namespace not in (None, prefix):
++            raise ValueError(f"Conflicting tool namespaces: {namespace} != {prefix}")
++        namespace, name = prefix, bare_name
++    return namespace, name
++
++
++def _namespace_name(namespace):
++    if isinstance(namespace, dict):
++        namespace = namespace.get("name")
++        if not namespace:
++            raise ValueError("Tool namespace requires a name")
++    if namespace is not None and (
++        not isinstance(namespace, str) or not namespace or "::" in namespace
++    ):
++        raise ValueError(f"Invalid tool namespace: {namespace!r}")
++    return namespace
++
++
++def _tool_name_for_encoding(tool: Dict[str, Any]) -> str:
++    namespace, name = _split_tool_name(tool.get("name"), tool.get("namespace"))
++    return name if namespace is None else f"{namespace}::{name}"
+ 
+ 
+ def tool_calls_from_openai_format(tool_calls):
+     """Convert OpenAI-format tool calls to internal format."""
+-    return [
+-        {
+-            "name": tool_call["function"]["name"],
+-            "arguments": tool_call["function"]["arguments"],
+-        }
+-        for tool_call in tool_calls
+-    ]
++    calls = []
++    for tool_call in tool_calls:
++        function = tool_call["function"]
++        namespace, name = _split_tool_name(
++            function.get("name"),
++            _tool_namespace(tool_call, function),
++        )
++        call = {"name": name, "arguments": function["arguments"]}
++        if namespace is not None:
++            call["namespace"] = namespace
++        calls.append(call)
++    return calls
+ 
+ 
+ def merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+@@ -92,10 +152,13 @@ def merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+ 
+         if role == "tool":
+             # Convert tool message to a user message with tool_result block
++            content = msg.get("content", "")
++            if msg.get("content_blocks") and not isinstance(msg.get("content"), str):
++                content = msg["content_blocks"]
+             tool_block = {
+                 "type": "tool_result",
+                 "tool_use_id": msg.get("tool_call_id", ""),
+-                "content": msg.get("content", ""),
++                "content": content,
+                 "_image_indices": msg.get("_image_indices", []),
+             }
+             # Merge into previous message if it's already a user (merged tool)
+@@ -115,13 +178,17 @@ def merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+         elif role == "user":
+             content_blocks = msg.get("content_blocks")
+             if content_blocks is None:
+-                content_blocks = [
+-                    {
+-                        "type": "text",
+-                        "text": msg.get("content", ""),
+-                        "_image_indices": msg.get("_image_indices", []),
+-                    }
+-                ]
++                content = msg.get("content", "")
++                if isinstance(content, list):
++                    content_blocks = content
++                else:
++                    content_blocks = [
++                        {
++                            "type": "text",
++                            "text": content,
++                            "_image_indices": msg.get("_image_indices", []),
++                        }
++                    ]
+             if (
+                 merged
+                 and merged[-1].get("role") == "user"
+@@ -197,7 +264,6 @@ REASONING_EFFORT_TEMPLATE = (
+ REASONING_EFFORT_MAPPINGS: Dict[str, int] = {
+     "low": 50,
+     "high": 75,
+-    "xhigh": 75,
+     "max": 100,
+ }
+ 
+@@ -474,7 +540,7 @@ def render_message(
+                 tool_call_template.format(
+                     dsml_token=dsml_token,
+                     tool_call_tag_name=tool_call_tag_name,
+-                    name=tc.get("name"),
++                    name=_tool_name_for_encoding(tc),
+                     arguments=encode_arguments_to_dsml(tc),
+                 )
+                 for tc in tool_calls
+@@ -557,8 +623,6 @@ def render_message(
+     elif (
+         messages[index].get("role") in ["user", "developer"]
+         or (messages[index].get("role") == "system" and index > 0)
+-        # A final assistant message left open by wo_eos is not followed by a turn.
+-        or (is_last and role == "assistant" and not wo_eos)
+     ):
+         # Normal generation: append Assistant + thinking token
+         # (mid-conversation system messages also trigger the assistant header)
+diff --git a/vllm/v1/core/sched/async_scheduler.py b/vllm/v1/core/sched/async_scheduler.py
+index 142c82e..87e7f90 100644
+--- a/vllm/v1/core/sched/async_scheduler.py
++++ b/vllm/v1/core/sched/async_scheduler.py
+@@ -35,12 +35,17 @@ class AsyncScheduler(Scheduler):
+             # plus num_spec_tokens in this scheduling step. Diffusion has no AR
+             # bonus token (num_sampled_tokens_per_step == 0) — only the canvas
+             # (spec) tokens.
+-            cur_num_spec_tokens = len(spec_decode_tokens.get(req_id, ()))
++            scheduled_drafts = spec_decode_tokens.get(req_id, ())
++            cur_num_spec_tokens = len(scheduled_drafts)
+             if (
+                 scheduler_output.has_structured_output_requests
+                 and request.use_structured_output
+             ):
+-                pending_structured_output_tokens |= request.num_output_placeholders > 0
++                # Worker-side drafts can still be placeholders after every
++                # earlier output has settled. Backfill before making the mask.
++                pending_structured_output_tokens |= (
++                    request.num_output_placeholders > 0 or -1 in scheduled_drafts
++                )
+                 structured_output_spec_decode |= cur_num_spec_tokens > 0
+             request.num_output_placeholders += (
+                 self.num_sampled_tokens_per_step + cur_num_spec_tokens
+diff --git a/vllm/v1/core/sched/output.py b/vllm/v1/core/sched/output.py
+index a6d6c32..2ee40ee 100644
+--- a/vllm/v1/core/sched/output.py
++++ b/vllm/v1/core/sched/output.py
+@@ -364,3 +364,8 @@ class GrammarOutput:
+     structured_output_request_ids: list[str]
+     # Bitmask ordered as structured_output_request_ids.
+     grammar_bitmask: "npt.NDArray[np.int32]"
++    # Per request, ordered as structured_output_request_ids: how many leading
++    # drafts the bitmask constrained. `grammar_bitmask` fills every row after
++    # the first -1 placeholder with the all-permissive `_full_mask`, so drafts
++    # from this index on must not be accepted. None invalidates every draft.
++    num_acceptable_drafts: list[int] | None = None
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 4a1bcc6..81fa1c0 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -93,7 +93,10 @@ from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
+ from vllm.v1.request import Request, RequestStatus, StreamingUpdate
+ from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+ from vllm.v1.spec_decode.metrics import SpecDecodingStats
+-from vllm.v1.structured_output import StructuredOutputManager
++from vllm.v1.structured_output import (
++    StructuredOutputManager,
++    strip_speculative_padding,
++)
+ from vllm.v1.token_buffer import extend_from_slice
+ from vllm.v1.utils import record_function_or_nullcontext
+ 
+@@ -529,6 +532,11 @@ class Scheduler(SchedulerInterface):
+         )
+         self._kv_fetch_counts: dict[str, int] = dict.fromkeys(KV_FETCH_STAGES, 0)
+         self._aborted_kv_loads: set[str] = set()
++        # Bounded FIFO set of aborted/failed WAITING_FOR_REMOTE_KVS request IDs
++        # recently freed upon finished_recving. Connectors with kv_role=kv_both
++        # (e.g. LMCacheMPConnector) may still emit a late finished_sending for
++        # these IDs on the same or subsequent step after seeing finished_req_ids.
++        self._freed_aborted_kv_loads: dict[str, None] = {}
+ 
+     def _drafts_unused(
+         self, request: Request, num_computed_tokens: int, num_new_tokens: int
+@@ -2387,7 +2395,14 @@ class Scheduler(SchedulerInterface):
+             structured_output_request_ids,
+             scheduler_output.scheduled_spec_decode_tokens,
+         )
+-        return GrammarOutput(structured_output_request_ids, bitmask)
++        spec_tokens = scheduler_output.scheduled_spec_decode_tokens
++        num_acceptable_drafts = [
++            len(strip_speculative_padding(spec_tokens.get(req_id, [])))
++            for req_id in structured_output_request_ids
++        ]
++        return GrammarOutput(
++            structured_output_request_ids, bitmask, num_acceptable_drafts
++        )
+ 
+     def update_from_output(
+         self,
+@@ -3908,10 +3923,38 @@ class Scheduler(SchedulerInterface):
+             else:
+                 assert RequestStatus.is_finished(req.status)
+                 self._aborted_kv_loads.discard(req_id)
++                self._freed_aborted_kv_loads[req_id] = None
++                if len(self._freed_aborted_kv_loads) > 1024:
++                    self._freed_aborted_kv_loads.pop(
++                        next(iter(self._freed_aborted_kv_loads))
++                    )
+                 self._free_blocks(self.requests[req_id])
+         for req_id in kv_connector_output.finished_sending or ():
+             logger.debug("Finished sending KV transfer for request %s", req_id)
+-            assert req_id in self.requests
++            if req_id in self._aborted_kv_loads:
++                # Request was aborted/failed while WAITING_FOR_REMOTE_KVS and
++                # its async KV load is still in flight; keep blocks allocated
++                # until finished_recving arrives to avoid use-after-free.
++                logger.debug(
++                    "Deferring finished_sending for in-flight aborted KV load %s",
++                    req_id,
++                )
++                continue
++            if req_id not in self.requests:
++                if req_id in self._freed_aborted_kv_loads:
++                    del self._freed_aborted_kv_loads[req_id]
++                    logger.debug(
++                        "Ignoring late finished_sending for already-freed "
++                        "aborted KV load %s",
++                        req_id,
++                    )
++                    continue
++                logger.warning(
++                    "Ignoring finished_sending for unknown/already-freed "
++                    "request %s",
++                    req_id,
++                )
++                continue
+             self._free_blocks(self.requests[req_id])
+ 
+     def _update_requests_with_invalid_blocks(
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index ae88ebf..610e6a0 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -2,7 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import itertools
+ from abc import ABC, abstractmethod
+-from collections import defaultdict
++from collections import defaultdict, deque
+ from collections.abc import Iterable, Sequence
+ from dataclasses import dataclass
+ from typing import TYPE_CHECKING, Any, ClassVar, Final
+@@ -1940,9 +1940,9 @@ class MambaManager(SingleTypeKVCacheManager):
+         )
+         self.cached_blocks_this_step: set[BlockHashWithGroupId] = set()
+         if self.prefix_caching:
+-            # Mapping from request ID to the index of the block
+-            # allocated in the previous step
+-            self.last_state_block_idx: dict[str, int] = {}
++            # Async PP may allocate several chunks before an older source state
++            # becomes safe to reclaim, so preserve every pending source index.
++            self.pending_state_block_indices: dict[str, deque[int]] = {}
+             self._num_retired_blocks: dict[str, int] = {}
+             # The set of the requests that have been allocated blocks
+             self._allocated_block_reqs: set[str] = set()
+@@ -2159,23 +2159,23 @@ class MambaManager(SingleTypeKVCacheManager):
+             request_id, processed_computed_tokens, num_prompt_tokens
+         )
+         if self.prefix_caching:
+-            # `last_state_block_idx` refers to the block index allocated two steps ago.
+-            # The block allocated in the previous step is used to copy Mamba states
+-            # into the block allocated in the current step; the earlier block is
+-            # no longer needed and should be freed here.
+-            last_state_block_idx = self.last_state_block_idx.get(request_id)
+-            # Blocks allocated during prefill may be non-contiguous. Use
+-            # `last_state_block_idx` to free the appropriate block and replace it
+-            # with a null block.
+-            if (
+-                last_state_block_idx is not None
+-                and last_state_block_idx
+-                < cdiv(processed_computed_tokens, self.block_size) - 1
+-            ):
++            pending = self.pending_state_block_indices.get(request_id)
++            if pending:
++                safe_before = cdiv(processed_computed_tokens, self.block_size) - 1
+                 blocks = self.req_to_blocks[request_id]
+-                if blocks[last_state_block_idx] != self._null_block:
+-                    self.block_pool.free_blocks([blocks[last_state_block_idx]])
+-                    blocks[last_state_block_idx] = self._null_block
++                retained: deque[int] = deque()
++                while pending:
++                    state_block_idx = pending.popleft()
++                    if state_block_idx < safe_before:
++                        if blocks[state_block_idx] != self._null_block:
++                            self.block_pool.free_blocks([blocks[state_block_idx]])
++                            blocks[state_block_idx] = self._null_block
++                    else:
++                        retained.append(state_block_idx)
++                if retained:
++                    self.pending_state_block_indices[request_id] = retained
++                else:
++                    self.pending_state_block_indices.pop(request_id, None)
+ 
+     def _needs_internal_checkpoint(
+         self,
+@@ -2357,17 +2357,17 @@ class MambaManager(SingleTypeKVCacheManager):
+             else:
+                 prev_block_len = len(req_blocks)
+                 blocks_allocated = request_id in self._allocated_block_reqs
+-                # Record the last state block
++                state_block_idx = None
+                 if blocks_allocated:
+-                    # We always save the running state at the last
+-                    # (1 + num_speculative_blocks) block
+-                    self.last_state_block_idx[request_id] = (
+-                        prev_block_len - 1 - self.num_speculative_blocks
+-                    )
++                    # The running state precedes the speculative scratch blocks.
++                    state_block_idx = prev_block_len - 1 - self.num_speculative_blocks
+                 elif prev_block_len > 0:
+-                    # When a new request hits the prefix cache, the last block
+-                    # saves the hit state.
+-                    self.last_state_block_idx[request_id] = prev_block_len - 1
++                    # A new prefix hit resumes from its final cached state block.
++                    state_block_idx = prev_block_len - 1
++                if state_block_idx is not None:
++                    self.pending_state_block_indices.setdefault(
++                        request_id, deque()
++                    ).append(state_block_idx)
+ 
+                 num_skipped_blocks = (
+                     num_required_blocks - self.num_speculative_blocks - 1
+@@ -2475,7 +2475,7 @@ class MambaManager(SingleTypeKVCacheManager):
+     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+         if self.prefix_caching:
+             self._allocated_block_reqs.discard(request_id)
+-            self.last_state_block_idx.pop(request_id, None)
++            self.pending_state_block_indices.pop(request_id, None)
+             self._num_retired_blocks.pop(request_id, None)
+             self._checkpoints.pop(request_id, None)
+             self._req_chunk_ranges.pop(request_id, None)
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index 01348c2..5e39837 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -769,6 +769,21 @@ class EngineCore:
+             if draft_token_ids is not None:
+                 self.scheduler.update_draft_token_ids(draft_token_ids)
+ 
++    def _sample_deferred_step(self, batch_queue) -> None:
++        """Backfill request-specific drafts before building the grammar mask."""
++        assert self.deferred_step is not None
++        scheduled, exec_future = self.deferred_step
++        self.deferred_step = None
++        if scheduled.has_structured_output_spec_decode:
++            drafts = self.model_executor.take_draft_token_ids(
++                list(scheduled.scheduled_spec_decode_tokens)
++            )
++            if drafts is not None:
++                self.scheduler.update_draft_token_ids_in_output(drafts, scheduled)
++        grammar = self.scheduler.get_grammar_bitmask(scheduled)
++        future = self.model_executor.sample_tokens(grammar, non_block=True)
++        batch_queue.appendleft((future, scheduled, exec_future))
++
+     def step_with_batch_queue(
+         self,
+     ) -> tuple[dict[int, EngineCoreOutputs] | None, bool]:
+@@ -812,7 +827,9 @@ class EngineCore:
+             else:
+                 if not scheduler_output.pending_structured_output_tokens:
+                     if scheduler_output.has_structured_output_spec_decode:
+-                        draft_token_ids = self.model_executor.take_draft_token_ids()
++                        draft_token_ids = self.model_executor.take_draft_token_ids(
++                            list(scheduler_output.scheduled_spec_decode_tokens)
++                        )
+                         if draft_token_ids is not None:
+                             self.scheduler.update_draft_token_ids_in_output(
+                                 draft_token_ids, scheduler_output
+@@ -840,12 +857,21 @@ class EngineCore:
+                     # or there are no more requests to schedule.
+                     return None, model_executed
+ 
+-        elif not batch_queue:
++        elif not batch_queue and self.deferred_step is None:
+             # Queue is empty. We should not reach here since this method should
+             # only be called when the scheduler contains requests or the queue
+             # is non-empty.
+             return None, False
+ 
++        if self.deferred_step is not None and not batch_queue:
++            # All earlier results have already been delivered, but this batch
++            # still references draft IDs generated by the worker in the prior
++            # step. There is no queued result to drain. Fetch those IDs before
++            # building the grammar bitmask; otherwise pop() below is empty and
++            # the request cannot advance.
++            self._sample_deferred_step(batch_queue)
++            return None, model_executed
++
+         if self._wait_for_new_request(batch_queue):
+             # Schedule the newly arrived request into the free slot.
+             return None, model_executed
+@@ -878,25 +904,7 @@ class EngineCore:
+         if self.deferred_step is not None and not any(
+             so.shares_requests_with(self.deferred_step[0]) for _, so, _ in batch_queue
+         ):
+-            deferred_scheduler_output, exec_future = self.deferred_step
+-            self.deferred_step = None
+-            # Update the deferred scheduler output before computing its grammar
+-            # bitmask.
+-            if deferred_scheduler_output.has_structured_output_spec_decode:
+-                draft_token_ids = self.model_executor.take_draft_token_ids()
+-                if draft_token_ids is not None:
+-                    # Update the draft token ids in the scheduler output while
+-                    # preserving the worker-provided draft slots.
+-                    self.scheduler.update_draft_token_ids_in_output(
+-                        draft_token_ids, deferred_scheduler_output
+-                    )
+-            # We now have the tokens needed to compute the bitmask for the
+-            # deferred request. Get the bitmask and call sample tokens.
+-            grammar_output = self.scheduler.get_grammar_bitmask(
+-                deferred_scheduler_output
+-            )
+-            future = self.model_executor.sample_tokens(grammar_output, non_block=True)
+-            batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
++            self._sample_deferred_step(batch_queue)
+ 
+         return engine_core_outputs, model_executed
+ 
+diff --git a/vllm/v1/executor/abstract.py b/vllm/v1/executor/abstract.py
+index 3c24d8f..1ef8d03 100644
+--- a/vllm/v1/executor/abstract.py
++++ b/vllm/v1/executor/abstract.py
+@@ -330,8 +330,12 @@ class Executor(ABC):
+             if error is not None:
+                 raise RuntimeError(f"Forward probe failed on worker {rank}: {error}")
+ 
+-    def take_draft_token_ids(self) -> DraftTokenIds | None:
+-        output: list[DraftTokenIds] = self.collective_rpc("take_draft_token_ids")
++    def take_draft_token_ids(
++        self, req_ids: list[str] | None = None
++    ) -> DraftTokenIds | None:
++        output: list[DraftTokenIds] = self.collective_rpc(
++            "take_draft_token_ids", args=(req_ids,)
++        )
+         return output[0]
+ 
+     def profile(
+diff --git a/vllm/v1/executor/multiproc_executor.py b/vllm/v1/executor/multiproc_executor.py
+index d9582fb..b75b1ec 100644
+--- a/vllm/v1/executor/multiproc_executor.py
++++ b/vllm/v1/executor/multiproc_executor.py
+@@ -461,10 +461,13 @@ class MultiprocExecutor(Executor):
+             timeout=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS,
+         )
+ 
+-    def take_draft_token_ids(self) -> DraftTokenIds | None:
++    def take_draft_token_ids(
++        self, req_ids: list[str] | None = None
++    ) -> DraftTokenIds | None:
+         # OPTIMIZATION: Get output only from a single worker (output_rank)
+         return self.collective_rpc(
+             "take_draft_token_ids",
++            args=(req_ids,),
+             unique_reply_rank=self.output_rank,
+             timeout=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS,
+         )
+diff --git a/vllm/v1/executor/uniproc_executor.py b/vllm/v1/executor/uniproc_executor.py
+index 229879c..621aaea 100644
+--- a/vllm/v1/executor/uniproc_executor.py
++++ b/vllm/v1/executor/uniproc_executor.py
+@@ -141,8 +141,12 @@ class UniProcExecutor(Executor):
+             single_value=True,
+         )
+ 
+-    def take_draft_token_ids(self) -> DraftTokenIds | None:
+-        return self.collective_rpc("take_draft_token_ids", single_value=True)
++    def take_draft_token_ids(
++        self, req_ids: list[str] | None = None
++    ) -> DraftTokenIds | None:
++        return self.collective_rpc(
++            "take_draft_token_ids", args=(req_ids,), single_value=True
++        )
+ 
+     def check_health(self) -> None:
+         # UniProcExecutor will always be healthy as long as
+diff --git a/vllm/v1/worker/gpu/buffer_utils.py b/vllm/v1/worker/gpu/buffer_utils.py
+index 8ebbc8b..ecacdb9 100644
+--- a/vllm/v1/worker/gpu/buffer_utils.py
++++ b/vllm/v1/worker/gpu/buffer_utils.py
+@@ -36,6 +36,26 @@ def set_default_max_concurrency(n: int) -> None:
+     _DEFAULT_MAX_CONCURRENCY = max(2, n)
+ 
+ 
++def async_copy_to_gpu(
++    x: torch.Tensor | np.ndarray,
++    out: torch.Tensor | None = None,
++    device: torch.device | None = None,
++    *,
++    pin_memory: bool = True,
++) -> torch.Tensor:
++    if isinstance(x, np.ndarray):
++        x = torch.from_numpy(x)
++    assert x.is_cpu
++
++    if out is None:
++        assert device is not None
++        out = torch.empty_like(x, device=device)
++
++    use_pinned = pin_memory and not out.is_cpu and is_pin_memory_available()
++    pinned = x.pin_memory() if use_pinned else x
++    return out.copy_(pinned, non_blocking=True)
++
++
+ class UvaBuffer:
+     def __init__(self, size: int | Sequence[int], dtype: torch.dtype):
+         if not is_uva_available():
+diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
+index fe2fbfd..0cb0939 100644
+--- a/vllm/v1/worker/gpu/cudagraph_utils.py
++++ b/vllm/v1/worker/gpu/cudagraph_utils.py
+@@ -4,7 +4,8 @@ import gc
+ import itertools
+ from collections import defaultdict
+ from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+-from contextlib import ExitStack
++from contextlib import ExitStack, contextmanager
++from contextvars import ContextVar
+ from dataclasses import dataclass, replace
+ from itertools import groupby, product
+ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+@@ -65,6 +66,21 @@ if TYPE_CHECKING:
+ 
+ logger = init_logger(__name__)
+ 
++_draft_capture_stream: ContextVar[torch.cuda.Stream | None] = ContextVar(
++    "draft_capture_stream", default=None
++)
++
++
++@contextmanager
++def draft_capture_stream(stream: torch.cuda.Stream | None):
++    """Scope the target stream to nested draft captures, including DSpark."""
++    token = _draft_capture_stream.set(stream)
++    try:
++        yield
++    finally:
++        _draft_capture_stream.reset(token)
++
++
+ 
+ class AttentionState(NamedTuple):
+     attn_metadata: dict[str, Any] | None
+@@ -474,6 +490,8 @@ class CudaGraphManager:
+             stream: Capture on this stream instead of a new one.
+ 
+         """
++        if stream is None:
++            stream = _draft_capture_stream.get()
+         with graph_capture(self.device, stream) as context, ExitStack() as stack:
+             self.capture_stream = context.stream
+             if self.ubatch_runner is not None:
+diff --git a/vllm/v1/worker/gpu/mm/encoder_runner.py b/vllm/v1/worker/gpu/mm/encoder_runner.py
+index 73ad28c..57ebba6 100644
+--- a/vllm/v1/worker/gpu/mm/encoder_runner.py
++++ b/vllm/v1/worker/gpu/mm/encoder_runner.py
+@@ -57,9 +57,24 @@ class EncoderRunner:
+         self.encoder_timing_registry: dict[str, EncoderTimingStats] = {}
+         self._timing_lock = threading.Lock()
+ 
+-        self.inputs_embeds = torch.zeros(
+-            max_num_tokens, hidden_size, dtype=dtype, device=device
+-        )
++        self._inputs_embeds: torch.Tensor | None = None
++        import os
++
++        if os.environ.get("VLLM_DSV41_IN_GRAPH_TEXT_EMBED", "0") != "1":
++            self._inputs_embeds = torch.zeros(
++                max_num_tokens, hidden_size, dtype=dtype, device=device
++            )
++
++    @property
++    def inputs_embeds(self) -> torch.Tensor:
++        if self._inputs_embeds is None:
++            self._inputs_embeds = torch.zeros(
++                self.max_num_tokens,
++                self.hidden_size,
++                dtype=self.dtype,
++                device=self.device,
++            )
++        return self._inputs_embeds
+ 
+     def has_cudagraph(self) -> bool:
+         return self.cudagraph_manager is not None
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 614e657..269902d 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -18,6 +18,7 @@ instead of embedding feature-specific logic directly.
+ 
+ import functools
+ import gc
++import os
+ import time
+ from collections.abc import Iterable, Iterator
+ from contextlib import AbstractContextManager, contextmanager
+@@ -116,11 +117,15 @@ from vllm.v1.worker.gpu.attn_utils import (
+     init_kv_cache,
+ )
+ from vllm.v1.worker.gpu.block_table import BlockTables
+-from vllm.v1.worker.gpu.buffer_utils import set_default_max_concurrency
++from vllm.v1.worker.gpu.buffer_utils import (
++    async_copy_to_gpu,
++    set_default_max_concurrency,
++)
+ from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
+ from vllm.v1.worker.gpu.cudagraph_utils import (
+     BatchExecutionDescriptor,
+     ModelCudaGraphManager,
++    draft_capture_stream,
+     has_compiled_submodule,
+     make_cudagraph_stats,
+ )
+@@ -880,6 +885,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         self.kv_caches = [
+             cache for cache in kv_caches_dict.values() if cache.device == self.device
+         ]
++        self.model_state.set_kv_cache_config(self.kv_cache_config)
+         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
+         self.replayssm_block_copy_tensors = get_replayssm_block_copy_tensors(
+             self.compilation_config.static_forward_context
+@@ -1102,7 +1108,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             self.aux_output_connector = get_aux_output_connector(
+                 self.model, self.vllm_config
+             )
+-        if self.supports_mm_inputs and self.is_first_pp_rank:
++        skip_offloaded_mm_profile = (
++            self.cache_config.kv_cache_memory_bytes is not None
++            and getattr(getattr(self.model, "vision", None), "_cpu_offloaded", False)
++        )
++        if (
++            self.supports_mm_inputs
++            and self.is_first_pp_rank
++            and not skip_offloaded_mm_profile
++        ):
+             mm_config = self.model_config.multimodal_config
+             if mm_config is not None and not mm_config.skip_mm_profiling:
+                 mm_budget = MultiModalBudget(
+@@ -1132,6 +1146,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         del hidden_states, sample_hidden_states
+         self.reset_encoder_cache()
+         gc.collect()
++        if torch.cuda.is_available():
++            torch.cuda.empty_cache()
+ 
+     def reset_mm_cache(self) -> None:
+         if self.encoder_cache is not None:
+@@ -1221,7 +1237,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                         self.cudagraph_manager.capture_stream,
+                     )
+                     if self.speculator is not None:
+-                        with self.draft_context():
++                        shared_stream = (
++                            self.cudagraph_manager.capture_stream
++                            if os.environ.get("VLLM_DSV41_SHARE_CAPTURE_STREAM") == "1"
++                            else None
++                        )
++                        with self.draft_context(), draft_capture_stream(shared_stream):
+                             self.speculator.capture()
+                     if self.adaptive_verification is not None and not profile_only:
+                         self.profile_adaptive_verification()
+@@ -1770,6 +1791,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+ 
+         # A diffusion prefill has no logit rows even when a bitmask row
+         # arrived for it.
++        invalid_drafts = None
+         if grammar_output is not None and logits.shape[0] > 0:
+             # Apply grammar bitmask to the logits in-place.
+             assert self.structured_outputs_worker is not None
+@@ -1779,6 +1801,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 grammar_output.structured_output_request_ids,
+                 grammar_output.grammar_bitmask,
+             )
++            invalid_drafts = grammar_invalid_drafts(
++                input_batch,
++                grammar_output.structured_output_request_ids,
++                grammar_output.num_acceptable_drafts,
++            )
+ 
+         sampler_output: SamplerOutput | None
+         if input_batch.num_reqs == 0:
+@@ -1797,6 +1824,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 input_batch,
+                 # Draft logits are needed for probabilistic rejection sampling.
+                 self.speculator.draft_logits,
++                invalid_drafts=invalid_drafts,
+             )
+ 
+         if shard_metadata is not None:
+@@ -2495,8 +2523,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         num_verified = torch.minimum(num_in_forward, num_drafted)
+         return num_drafted, num_verified
+ 
+-    def take_draft_token_ids(self) -> DraftTokenIds | None:
+-        return self.draft_tokens_handler.get_draft_tokens()
++    def take_draft_token_ids(
++        self, req_ids: list[str] | None = None
++    ) -> DraftTokenIds | None:
++        if req_ids is None:
++            return self.draft_tokens_handler.get_draft_tokens()
++        # Async PP can interleave unrelated batches between the producer of a
++        # request's drafts and the structured-output verifier. The handler's
++        # last-batch snapshot is not keyed by request and may already have been
++        # replaced. Read the per-request persistent draft buffer instead.
++        live_ids = [
++            req_id for req_id in req_ids if req_id in self.req_states.req_id_to_index
++        ]
++        if not live_ids:
++            return DraftTokenIds([], [])
++        slots = [self.req_states.req_id_to_index[req_id] for req_id in live_ids]
++        return DraftTokenIds(live_ids, self.req_states.draft_tokens[slots].tolist())
+ 
+     @torch.inference_mode()
+     @step_eplb_after()
+@@ -2681,3 +2723,40 @@ def sort_batch_req_ids(
+         num,
+     )
+     return sorted(num_tokens_per_req, key=key)
++
++
++def grammar_invalid_drafts(
++    input_batch: InputBatch,
++    grammar_req_ids: list[str],
++    num_acceptable_drafts: list[int] | None,
++) -> torch.Tensor | None:
++    """Mask over logit rows whose draft was verified against a permissive row.
++
++    Draft i sits at local position i + 1, and drafts from `num_acceptable_drafts`
++    on met `_full_mask`. Local positions come from the device `cu_num_logits`, so
++    this stays right when adaptive verification trims drafts on device.
++    Returns None when there is nothing to invalidate.
++    """
++    if not grammar_req_ids or input_batch.num_draft_tokens == 0:
++        return None
++    req_id_to_idx = {req_id: i for i, req_id in enumerate(input_batch.req_ids)}
++    limit = np.full(input_batch.num_reqs, np.iinfo(np.int32).max, dtype=np.int32)
++    for i, req_id in enumerate(grammar_req_ids):
++        req_idx = req_id_to_idx.get(req_id)
++        if req_idx is not None:
++            # None (an older scheduler, or warmup): invalidate the whole window.
++            limit[req_idx] = (
++                num_acceptable_drafts[i] if num_acceptable_drafts is not None else 0
++            )
++    # Adaptive verification only trims drafts, so this bound holds either way.
++    num_drafts = input_batch.num_draft_tokens_per_req
++    if num_drafts is not None and (limit >= num_drafts).all():
++        return None
++    local_pos = input_batch.expanded_local_pos
++    cu_num_logits = input_batch.cu_num_logits
++    row_limit = torch.repeat_interleave(
++        async_copy_to_gpu(limit, device=local_pos.device, pin_memory=False),
++        cu_num_logits[1:] - cu_num_logits[:-1],
++        output_size=local_pos.shape[0],
++    )
++    return local_pos > row_limit
+diff --git a/vllm/v1/worker/gpu/model_states/interface.py b/vllm/v1/worker/gpu/model_states/interface.py
+index daaadc1..8317f91 100644
+--- a/vllm/v1/worker/gpu/model_states/interface.py
++++ b/vllm/v1/worker/gpu/model_states/interface.py
+@@ -137,6 +137,11 @@ class ModelState(ABC):
+     def apply_staged_writes(self) -> None:
+         return None
+ 
++    def set_kv_cache_config(self, kv_cache_config: KVCacheConfig) -> None:
++        """Hook run once the runner binds a KV cache config, before any
++        request is added. No-op by default."""
++        return None
++
+     def initialize_kv_cache(
+         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
+     ) -> None:
+diff --git a/vllm/v1/worker/gpu/model_states/mamba_hybrid.py b/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+index c87fb34..5a2baf4 100644
+--- a/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
++++ b/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+@@ -22,7 +22,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
+     ShortConvAttentionMetadataBuilder,
+ )
+ from vllm.v1.core.sched.output import NewRequestData
+-from vllm.v1.kv_cache_interface import KVCacheConfig
++from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+ from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+ from vllm.v1.worker.gpu.block_table import BlockTables
+ from vllm.v1.worker.gpu.input_batch import InputBatch
+@@ -105,6 +105,7 @@ class MambaHybridModelState(DefaultModelState):
+         )
+         if self.prefix_caching or self._use_replayssm_trackers:
+             self._mamba_ctx: MambaSpecDecodeGPUContext | None = None
++            self._mamba_spec: MambaSpec | None = None
+             self._mamba_state_copy_funcs: MambaStateCopyFuncsByType | None = None
+         if self.prefix_caching:
+             self._mamba_state_idx_gpu = torch.zeros(
+@@ -117,16 +118,37 @@ class MambaHybridModelState(DefaultModelState):
+                 self.max_num_reqs, dtype=torch.int32, device=self.device
+             )
+ 
++    def set_kv_cache_config(self, kv_cache_config: KVCacheConfig) -> None:
++        if not self.prefix_caching:
++            return
++        mamba_groups = get_mamba_groups(kv_cache_config)
++        if not mamba_groups:
++            return
++        mamba_spec = next(iter(mamba_groups))
++        assert all(
++            spec.block_size == mamba_spec.block_size
++            and spec.num_speculative_blocks == mamba_spec.num_speculative_blocks
++            for spec in mamba_groups
++        ), "all mamba groups must share cache scheduling parameters"
++        self._mamba_spec = mamba_spec
++
+     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+         super().add_request(req_index, new_req_data)
+         # Must reset the speculative acceptance count in this idx which could be stale.
+         self.num_accepted_tokens_gpu[req_index].fill_(1)
+         if self.prefix_caching:
+             # Seed the running state block from the resumed/prefilled position.
+-            # The column is in mamba blocks. cache_config.block_size is the
+-            # min over prefix-cacheable groups, so a drafter group with its own
+-            # smaller block (e.g. DFlash) pulls it below mamba_block_size.
+-            mamba_block_size = self.cache_config.mamba_block_size
++            # Prefer resolved MambaSpec.block_size so page unification never
++            # drifts from cache_config.mamba_block_size.
++            mamba_block_size = (
++                self._mamba_spec.block_size
++                if self._mamba_spec is not None
++                else (
++                    self._mamba_ctx.block_size
++                    if self._mamba_ctx is not None
++                    else self.cache_config.mamba_block_size
++                )
++            )
+             assert mamba_block_size is not None
+             self._mamba_state_idx_gpu[req_index].fill_(
+                 (new_req_data.num_computed_tokens - 1) // mamba_block_size
+diff --git a/vllm/v1/worker/gpu/sample/batch_shard.py b/vllm/v1/worker/gpu/sample/batch_shard.py
+index f416d3d..c2dd2be 100644
+--- a/vllm/v1/worker/gpu/sample/batch_shard.py
++++ b/vllm/v1/worker/gpu/sample/batch_shard.py
+@@ -433,9 +433,13 @@ def _shard_grammar_output(
+     bitmask = grammar_output.grammar_bitmask
+     blocks = bitmask.reshape(len(grammar_req_ids), -1, bitmask.shape[-1])
+     local_bitmask = blocks[keep].reshape(-1, bitmask.shape[-1])
++    num_acceptable = grammar_output.num_acceptable_drafts
++    if num_acceptable is not None:
++        num_acceptable = [num_acceptable[i] for i in keep]
+     return GrammarOutput(
+         structured_output_request_ids=local_ids,
+         grammar_bitmask=local_bitmask,
++        num_acceptable_drafts=num_acceptable,
+     )
+ 
+ 
+diff --git a/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py b/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
+index c1844c2..71bb6ba 100644
+--- a/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
++++ b/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
+@@ -272,6 +272,7 @@ class RejectionSampler:
+         expanded_idx_mapping: torch.Tensor,
+         expanded_local_pos: torch.Tensor,
+         seq_lens_upper_bound_np: np.ndarray,
++        verify_draft_sampled: torch.Tensor,
+     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+         processed_logits = self.sampler.apply_sampling_params(
+             logits,
+@@ -286,7 +287,7 @@ class RejectionSampler:
+         sampled, num_sampled = rejection_sample(
+             processed_logits,
+             draft_logits,
+-            draft_sampled,
++            verify_draft_sampled,
+             cu_num_logits,
+             pos,
+             idx_mapping,
+@@ -323,12 +324,15 @@ class RejectionSampler:
+         pos: torch.Tensor,
+         max_chunk_logits: int,
+         logprobs_dims: tuple[int, int] | None,
++        verify_draft_sampled: torch.Tensor | None = None,
+     ) -> tuple[
+         torch.Tensor,
+         torch.Tensor,
+         LogprobsTensors | None,
+         SamplingMaskTensors | None,
+     ]:
++        if verify_draft_sampled is None:
++            verify_draft_sampled = draft_sampled
+         cu_num_logits_np = input_batch.cu_num_logits_np
+         use_processed_logits = self.sampler.logprobs_mode in PROCESSED_LOGPROBS_MODES
+         num_reqs = input_batch.num_reqs
+@@ -372,6 +376,7 @@ class RejectionSampler:
+                 input_batch.expanded_idx_mapping[lo:hi],
+                 input_batch.expanded_local_pos[lo:hi],
+                 input_batch.seq_lens_cpu_upper_bound.numpy()[start:end],
++                verify_draft_sampled[lo:hi],
+             )
+             chunk_logprobs = self._get_logprobs_tensors(
+                 sampled,
+@@ -434,6 +439,7 @@ class RejectionSampler:
+         logits: torch.Tensor,
+         input_batch: InputBatch,
+         draft_logits: DraftLogitsCache | None = None,
++        invalid_drafts: torch.Tensor | None = None,
+     ) -> SamplerOutput:
+         # NOTE(woosuk): We intentionally compute num_nans before sampling to make clear
+         # that num_nans is computed before applying penalties and temperature.
+@@ -448,6 +454,14 @@ class RejectionSampler:
+             self.sampler.req_states.prefill_len.gpu,
+         )
+ 
++        # Marking a draft invalid (`is_valid_draft = draft_sampled >= 0`) pins the
++        # accepted length before it reaches a permissive bitmask row. Only
++        # verification sees the copy: `apply_sampling_params` and watermarking
++        # keep the real draft ids.
++        verify_draft_sampled = draft_sampled
++        if invalid_drafts is not None:
++            verify_draft_sampled = draft_sampled.masked_fill(invalid_drafts, -1)
++
+         logprobs_dims = self.sampler.get_logprobs_dims(input_batch.idx_mapping_np)
+         chunk_logit_limit = get_max_chunk_logits(logits.shape[1])
+         (
+@@ -463,6 +477,7 @@ class RejectionSampler:
+             pos,
+             chunk_logit_limit,
+             logprobs_dims,
++            verify_draft_sampled,
+         )
+ 
+         num_sampled, num_rejected = get_num_sampled_and_rejected(
+diff --git a/vllm/v1/worker/gpu_worker.py b/vllm/v1/worker/gpu_worker.py
+index 0df57f6..f9d3a97 100644
+--- a/vllm/v1/worker/gpu_worker.py
++++ b/vllm/v1/worker/gpu_worker.py
+@@ -1030,6 +1030,10 @@ class Worker(WorkerBase):
+         ):
+             self.model_runner._init_kv_zero_meta()
+ 
++        from vllm.dsv41_memory import maybe_enable_expandable_after_kv
++
++        maybe_enable_expandable_after_kv()
++
+     def extensible_kv_cache_unsupported_reason(self) -> str | None:
+         # Every rank must reach the same decision: one that keeps the feature
+         # would wait in the block-count all-reduces for one that dropped it.
+@@ -1579,8 +1583,10 @@ class Worker(WorkerBase):
+             return self.model_runner.pool()
+         return None
+ 
+-    def take_draft_token_ids(self) -> DraftTokenIds | None:
+-        return self.model_runner.take_draft_token_ids()
++    def take_draft_token_ids(
++        self, req_ids: list[str] | None = None
++    ) -> DraftTokenIds | None:
++        return self.model_runner.take_draft_token_ids(req_ids)
+ 
+     def profile(
+         self,
+diff --git a/vllm/v1/worker/workspace.py b/vllm/v1/worker/workspace.py
+index 5abbcf5..18da345 100644
+--- a/vllm/v1/worker/workspace.py
++++ b/vllm/v1/worker/workspace.py
+@@ -129,6 +129,20 @@ class WorkspaceManager:
+         """Check if workspace is locked."""
+         return self._locked
+ 
++    def fits(self, *shapes_and_dtypes: tuple[tuple[int, ...], torch.dtype]) -> bool:
++        """True if ``get_simultaneous(*shapes_and_dtypes)`` would be served by
++        the current slot's buffer without a resize (safe during graph capture)."""
++        total_bytes = sum(
++            round_up(_compute_bytes(s, d), 256) for s, d in shapes_and_dtypes
++        )
++        workspace_id = dbo_current_ubatch_id() * self._num_lanes + _workspace_lane.get()
++        if workspace_id >= len(self._current_workspaces):
++            return False
++        return (
++            self._workspace_size_bytes(self._current_workspaces[workspace_id])
++            >= total_bytes
++        )
++
+     def _get_workspace_id(self) -> int:
+         lane = _workspace_lane.get()
+         if lane >= self._num_lanes:

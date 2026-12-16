@@ -1,0 +1,459 @@
+diff --git a/tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_all_reduce.py b/tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_all_reduce.py
+index d168a69..7a5cc35 100644
+--- a/tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_all_reduce.py
++++ b/tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_all_reduce.py
+@@ -1,12 +1,12 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""The SM80 boundaries' two-shot Lamport all-reduce (`AmpereAllReduce`),
+-alone and fused with the mHC boundary, at TP8.
++"""The SM80 boundaries' TP4 Lamport all-reduce (`AmpereAllReduce`),
++alone and fused with the mHC boundary, at TP4.
+ 
+ Each check runs one rank late, so a missing wait reads a peer's stale data:
+ 
+ * calls of 1 to 128 rows in an order that cycles every row's generations,
+-  every other call on five CTAs (several rows each): within one BF16 ulp of
++  every other call on five CTAs (several rows each): within a BF16 rounding bound of
+   the FP32 sum of the partials (which include +0/-0 pairs that look like
+   the Lamport sentinel), and bitwise equal on every rank;
+ * the all-reduce fused with a boundary's post-mix, collapse and RMSNorm
+@@ -24,7 +24,7 @@ Each check runs one rank late, so a missing wait reads a peer's stale data:
+ * the boundary dispatch: the kernel up to its capacity, the TP group's
+   all-reduce above it.
+ 
+-Needs eight SM80 GPUs with peer access; under a minute. For a stress run, run
++Needs four SM80 GPUs with peer access; under a minute. For a stress run, run
+ this file with `python -m` as the module
+ `tests.models.deepseek_v41.nvidia.specialized_decode.ampere.test_all_reduce`, with
+ `--replays 2000000`: CUDA graphs of three all-reduces of different row
+@@ -32,7 +32,7 @@ counts each, some with the ranks skewed, replayed in one seeded random order
+ with new inputs every replay; a device-side count of the elements that differ
+ from the expected sum must stay 0. Rank r feeds `(t * (2r + 3)) % 61 - 30`
+ with `t` the element index plus 7 times the replay plus 13 times the call,
+-mod 61: every sum is an integer of magnitude at most 240, so exact in BF16,
++mod 61: every sum is an integer of magnitude at most 120, so exact in BF16,
+ and the 61 residues give 61 different sums. An all-reduce that read an
+ earlier call's data, wrote a sum to another offset or left an element
+ unwritten would show up as a mismatch.
+@@ -46,11 +46,11 @@ from functools import partial
+ from types import SimpleNamespace
+ 
+ import pytest
+-import torch
+ 
+-from vllm.platforms import current_platform
++torch = pytest.importorskip("torch")
++current_platform = pytest.importorskip("vllm.platforms").current_platform
+ 
+-TP = 8
++TP = 4
+ HIDDEN = 5120
+ TOP_K = 6
+ EPS = 1e-6
+@@ -77,7 +77,7 @@ def _partial(rows: int, rank: int, seed: int) -> torch.Tensor:
+ 
+ 
+ def _assert_reduced(out: torch.Tensor, x: torch.Tensor) -> None:
+-    """`out` is within one BF16 ulp of the FP32 sum of every rank's `x`
++    """`out` is within a BF16 rounding bound of the FP32 sum of every rank's `x`
+     and bitwise the same on every rank."""
+     from vllm.distributed import get_tp_group
+ 
+@@ -85,8 +85,9 @@ def _assert_reduced(out: torch.Tensor, x: torch.Tensor) -> None:
+     rows = x.shape[0]
+     partials = group.all_gather(x, dim=0).view(TP, rows, HIDDEN)
+     want = partials.float().sum(0)
+-    ulp = torch.maximum(want.abs(), torch.full_like(want, 2**-126)) * 2**-7
+-    assert ((out.float() - want).abs() <= ulp).all(), rows
++    # Ring rounds at each of three hops, including before cancellation.
++    bound = partials.float().abs().sum(0) * 0.016
++    assert ((out.float() - want).abs() <= bound).all(), rows
+     outs = group.all_gather(out, dim=0).view(TP, rows, HIDDEN)
+     assert torch.equal(outs.view(torch.int16), out.expand(TP, -1, -1).view(torch.int16))
+ 
+@@ -135,8 +136,17 @@ def _assert_post_collapsed(reduce, x, boundary, pre, write_aux, got) -> None:
+     )
+ 
+     streams, post, comb, _, weight = boundary
++    if reduce.use_recdouble_oneshot and x.size(0) <= reduce.oneshot_capacity:
++        # Tiny post-collapse uses pairwise BF16 sums, standalone uses Ring.
++        from vllm.distributed import get_tp_group
++
++        a, b, c, d = get_tp_group().all_gather(x, dim=0).chunk(4)
++        reduced = (a + b) + (c + d)
++        reduced = reduced.masked_fill(reduced == 0, 0.0)
++    else:
++        reduced = reduce(x)
+     want = mhc_post_collapse(
+-        reduce(x), streams, post.view(-1, 4), comb, pre, weight, EPS, write_aux
++        reduced, streams, post.view(-1, 4), comb, pre, weight, EPS, write_aux
+     )
+     for out, expected in zip(got, want):
+         assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+@@ -176,8 +186,20 @@ def _check(rank: int) -> None:
+         got = reduce.finalize_post_collapse(
+             *moe, streams, post, comb, pre, weight, EPS, write_aux
+         )
+-        want = reduce.post_collapse(
+-            _moe_partial(*moe), streams, post, comb, pre, weight, EPS, write_aux
++        # Finalize uses Ring even for tiny NODE inputs.
++        from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc import (
++            mhc_post_collapse,
++        )
++
++        want = mhc_post_collapse(
++            reduce(_moe_partial(*moe)),
++            streams,
++            post.view(-1, 4),
++            comb,
++            pre,
++            weight,
++            EPS,
++            write_aux,
+         )
+         for out, expected in zip(got, want):
+             assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+@@ -185,7 +207,9 @@ def _check(rank: int) -> None:
+     torch.accelerator.synchronize()
+     torch.distributed.barrier(get_tp_group().cpu_group)
+     assert (reduce.mailbox.view(torch.int16) == -32768).all()
+-    assert int(reduce.generations.min()) >= 0 and int(reduce.generations.max()) < 3
++    assert (
++        int(reduce.generations_all.min()) >= 0 and int(reduce.generations_all.max()) < 3
++    )
+ 
+     # One graph of two calls, a fused and a finalizing one, replayed with
+     # new inputs.
+@@ -307,11 +331,43 @@ def _check_replays(rank: int, replays: int) -> tuple[int, int]:
+ 
+ 
+ def _worker(rank: int, port: str, skip_path: str, replays: int) -> None:
+-    from tests.utils import init_test_distributed_environment
++    try:
++        from tests.utils import init_test_distributed_environment
++    except ModuleNotFoundError:
++        from vllm.distributed import (
++            ensure_model_parallel_initialized,
++            init_distributed_environment,
++        )
++        from vllm.platforms import current_platform
++
++        def init_test_distributed_environment(
++            tp_size: int,
++            pp_size: int,
++            rank: int,
++            distributed_init_port: str,
++            local_rank: int = -1,
++        ) -> None:
++            init_method = f"tcp://127.0.0.1:{distributed_init_port}"
++            init_distributed_environment(
++                world_size=pp_size * tp_size,
++                rank=rank,
++                distributed_init_method=init_method,
++                local_rank=local_rank,
++                backend=current_platform.dist_backend,
++            )
++            ensure_model_parallel_initialized(tp_size, pp_size)
+     from vllm.config import VllmConfig, set_current_vllm_config
+     from vllm.distributed import cleanup_dist_env_and_memory, get_tp_group
+     from vllm.models.deepseek_v41.nvidia.ops import mhc
++    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import (
++        columns,
++        indexer,
++    )
++    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.all_reduce import (
++        ampere_peer_topology,
++    )
+ 
++    os.environ.setdefault("VLLM_DSV41_TP4_TOPO", "auto")
+     torch.accelerator.set_device_index(rank)
+     with set_current_vllm_config(VllmConfig()), torch.inference_mode():
+         init_test_distributed_environment(TP, 1, rank, port, local_rank=rank)
+@@ -324,13 +380,22 @@ def _worker(rank: int, port: str, skip_path: str, replays: int) -> None:
+             ),
+         )
+         supported = torch.tensor([int(mhc.supports_ampere_all_reduce(config))])
++        topology = ampere_peer_topology()
++        if topology is None:
++            assert not supported.item() and mhc._ampere_all_reduce is None
++        if topology in (None, "pcie_node"):
++            assert not columns.supports_column_gathers(config)
++            indexer.init_ampere_all_gather(config)
++            assert indexer._decode_gather(get_tp_group()) is None
+         torch.distributed.all_reduce(
+             supported, torch.distributed.ReduceOp.MIN, get_tp_group().cpu_group
+         )
+         if not supported.item():
+             if rank == 0:
+                 with open(skip_path, "w") as f:
+-                    f.write("vLLM's custom all-reduce is off: no full peer access")
++                    f.write("TP4 peer reduction unavailable")
++            torch.cuda.synchronize()
++            torch.distributed.barrier(get_tp_group().cpu_group)
+             cleanup_dist_env_and_memory()
+             return
+         mhc.init_ampere_all_reduce(config)
+@@ -344,14 +409,16 @@ def _worker(rank: int, port: str, skip_path: str, replays: int) -> None:
+             assert errors == 0
+         else:
+             _check(rank)
++        torch.cuda.synchronize()
++        torch.distributed.barrier(get_tp_group().cpu_group)
+         cleanup_dist_env_and_memory()
+ 
+ 
+ def _spawn(replays: int) -> str | None:
+-    """Run the checks (or the stress replays) on eight GPUs; returns why they
++    """Run the checks (or the stress replays) on four GPUs; returns why they
+     were skipped, if they were."""
+     if torch.accelerator.device_count() < TP:
+-        return "needs eight GPUs"
++        return "needs four GPUs"
+     from vllm.utils.network_utils import get_open_port
+ 
+     with tempfile.TemporaryDirectory() as tmp:
+@@ -365,7 +432,7 @@ def _spawn(replays: int) -> str | None:
+     return None
+ 
+ 
+-@pytest.mark.distributed(num_gpus=8)
++@pytest.mark.distributed(num_gpus=4)
+ @pytest.mark.skipif(not current_platform.is_device_capability(80), reason="needs SM80")
+ def test_ampere_all_reduce():
+     skipped = _spawn(0)
+diff --git a/tests/v1/core/test_async_structured_draft_handoff.py b/tests/v1/core/test_async_structured_draft_handoff.py
+new file mode 100644
+index 0000000..417a814
+--- /dev/null
++++ b/tests/v1/core/test_async_structured_draft_handoff.py
+@@ -0,0 +1,138 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Worker-side structured draft backfill with async pipeline scheduling."""
++
++from collections import deque
++from contextlib import nullcontext
++from types import SimpleNamespace
++from unittest.mock import Mock, patch
++
++import pytest
++import torch
++
++from vllm.v1.core.sched.async_scheduler import AsyncScheduler
++from vllm.v1.core.sched.scheduler import Scheduler
++from vllm.v1.engine.core import EngineCore
++from vllm.v1.worker.gpu.model_runner import GPUModelRunner
++
++pytestmark = pytest.mark.cpu_test
++
++
++@pytest.mark.parametrize(
++    ("structured", "prior_placeholders", "drafts", "expected_pending"),
++    [
++        (True, 0, [-1, -1, -1], True),
++        (True, 0, [12, 13, 14], False),
++        (True, 2, [12, 13, 14], True),
++        (False, 0, [-1, -1, -1], False),
++        (True, 0, [], False),
++    ],
++)
++def test_async_structured_draft_handoff_without_prior_output(
++    structured: bool,
++    prior_placeholders: int,
++    drafts: list[int],
++    expected_pending: bool,
++):
++    """A worker-side -1 draft needs backfill even after all outputs settled."""
++    scheduler = object.__new__(AsyncScheduler)
++    request = SimpleNamespace(
++        is_prefill_chunk=False,
++        use_structured_output=structured,
++        num_output_placeholders=prior_placeholders,
++        num_output_placeholder_steps=0,
++        spec_token_ids=[],
++    )
++    scheduler.requests = {"req": request}
++    scheduler.num_sampled_tokens_per_step = 1
++    scheduler.current_step = 0
++    scheduler.decode_stagger = 1
++    output = SimpleNamespace(
++        num_scheduled_tokens={"req": 1 + len(drafts)},
++        scheduled_spec_decode_tokens={"req": drafts},
++        num_spec_tokens_to_schedule=3,
++        has_structured_output_requests=structured,
++        has_structured_output_spec_decode=False,
++        pending_structured_output_tokens=False,
++    )
++    with patch.object(Scheduler, "_update_after_schedule"):
++        scheduler._update_after_schedule(output)
++    assert output.pending_structured_output_tokens is expected_pending
++    assert request.num_output_placeholders == prior_placeholders + 1 + len(drafts)
++
++
++def test_request_keyed_drafts_survive_interleaved_batches():
++    """Read B's persistent draft slot even if A replaced the last-batch snapshot."""
++    runner = object.__new__(GPUModelRunner)
++    runner.req_states = SimpleNamespace(
++        req_id_to_index={"A": 1, "B": 0},
++        draft_tokens=torch.tensor([[31, 32, 33], [11, 12, 13]]),
++    )
++    runner.draft_tokens_handler = Mock()
++    runner.draft_tokens_handler.get_draft_tokens.return_value = SimpleNamespace(
++        req_ids=["A"], draft_token_ids=[[11, 12, 13]]
++    )
++    result = runner.take_draft_token_ids(["B", "gone"])
++    assert result.req_ids == ["B"]
++    assert result.draft_token_ids == [[31, 32, 33]]
++    runner.draft_tokens_handler.get_draft_tokens.assert_not_called()
++    empty = runner.take_draft_token_ids(["gone"])
++    assert empty.req_ids == [] and empty.draft_token_ids == []
++
++
++def test_async_structured_backfill_with_empty_batch_queue():
++    """Backfill before sampling when the previous result was already delivered."""
++    core = object.__new__(EngineCore)
++    core.deferred_step = None
++    core.is_mm_encoder_only = False
++    core.num_executed_steps = 0
++    core.batch_queue = deque(maxlen=2)
++    core.batch_queue_size = 2
++    core.is_ec_consumer = True
++    core.is_pooling_model = False
++    core.check_for_draft_tokens = True
++    events: list[str] = []
++    output = SimpleNamespace(
++        num_scheduled_tokens={"req": 4},
++        scheduled_spec_decode_tokens={"req": [-1, -1, -1]},
++        total_num_scheduled_tokens=4,
++        pending_structured_output_tokens=True,
++        has_structured_output_spec_decode=True,
++    )
++    core.scheduler = Mock()
++    core.scheduler.should_schedule.return_value = True
++    core.scheduler.schedule.return_value = output
++
++    def update_drafts(draft_ids, scheduled):
++        events.append("backfill")
++        assert draft_ids == [42, 43, 44]
++        scheduled.scheduled_spec_decode_tokens["req"] = draft_ids
++
++    core.scheduler.update_draft_token_ids_in_output.side_effect = update_drafts
++
++    def grammar(scheduled):
++        events.append("grammar")
++        assert scheduled.scheduled_spec_decode_tokens["req"] == [42, 43, 44]
++        return "constrained grammar"
++
++    core.scheduler.get_grammar_bitmask.side_effect = grammar
++    core.model_executor = Mock()
++    exec_future = object()
++    sample_future = object()
++    core.model_executor.execute_model.return_value = exec_future
++
++    def take_drafts(req_ids):
++        events.append("take_drafts")
++        assert req_ids == ["req"]
++        return [42, 43, 44]
++
++    core.model_executor.take_draft_token_ids.side_effect = take_drafts
++    core.model_executor.sample_tokens.side_effect = lambda *args, **kwargs: (
++        events.append("sample") or sample_future
++    )
++    core.log_error_detail = lambda scheduled: nullcontext()
++    core._should_throttle_prefills = lambda: False
++
++    assert core.step_with_batch_queue() == (None, True)
++    assert events == ["take_drafts", "backfill", "grammar", "sample"]
++    assert list(core.batch_queue) == [(sample_future, output, exec_future)]
+diff --git a/tests/v1/worker/test_grammar_invalid_drafts.py b/tests/v1/worker/test_grammar_invalid_drafts.py
+new file mode 100644
+index 0000000..6c85b88
+--- /dev/null
++++ b/tests/v1/worker/test_grammar_invalid_drafts.py
+@@ -0,0 +1,85 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Which speculative drafts a structured-output request may accept.
++
++`StructuredOutputManager.grammar_bitmask` fills row i before it inspects
++`req_tokens[i]`, so with the first -1 placeholder at index j rows 0..j carry a
++real mask and rows j+1.. carry the all-permissive `_full_mask`. Drafts j..K-1
++must therefore be rejected, or the request samples with no grammar constraint
++at a position the model really does sample.
++"""
++
++from types import SimpleNamespace
++
++import numpy as np
++import torch
++
++from vllm.v1.worker.gpu.model_runner import grammar_invalid_drafts
++
++
++def _input_batch(req_ids, num_drafts, num_admitted=None):
++    """`num_admitted` is what adaptive verification kept on device."""
++    num_admitted = num_drafts if num_admitted is None else num_admitted
++    rows = [n + 1 for n in num_admitted]
++    return SimpleNamespace(
++        req_ids=list(req_ids),
++        num_reqs=len(req_ids),
++        num_draft_tokens=sum(num_drafts),
++        num_draft_tokens_per_req=np.array(num_drafts, dtype=np.int32),
++        cu_num_logits=torch.tensor([0, *np.cumsum(rows)], dtype=torch.int32),
++        expanded_local_pos=torch.cat(
++            [torch.arange(n, dtype=torch.int32) for n in rows]
++        ),
++    )
++
++
++def _invalid_rows(batch, grammar_req_ids, num_acceptable):
++    mask = grammar_invalid_drafts(batch, grammar_req_ids, num_acceptable)
++    return None if mask is None else mask.nonzero().flatten().tolist()
++
++
++def test_reject_whole_window_when_nothing_was_backfilled():
++    # Request "g" is at rows 0..3 (1 + 3 drafts), so its drafts are rows 1..3.
++    batch = _input_batch(["g", "p"], [3, 3])
++    assert _invalid_rows(batch, ["g"], [0]) == [1, 2, 3]
++
++
++def test_keep_the_drafts_the_bitmask_could_see():
++    batch = _input_batch(["g", "p"], [3, 3])
++    assert _invalid_rows(batch, ["g"], [2]) == [3]
++
++
++def test_reject_nothing_when_fully_backfilled():
++    batch = _input_batch(["g", "p"], [3, 3])
++    assert _invalid_rows(batch, ["g"], [3]) is None
++
++
++def test_rows_are_offset_per_request():
++    batch = _input_batch(["p", "g"], [3, 3])
++    assert _invalid_rows(batch, ["g"], [0]) == [5, 6, 7]
++
++
++def test_follow_the_device_layout_under_adaptive_verification():
++    # Scheduled 3 drafts each, but adaptive verification admitted 2 for "a" and
++    # 3 for "b": the real rows are a=0..2, b=3..6, not the scheduled 0..3, 4..7.
++    batch = _input_batch(["a", "b"], [3, 3], num_admitted=[2, 3])
++    assert _invalid_rows(batch, ["a", "b"], [1, 0]) == [2, 4, 5, 6]
++
++
++def test_fall_back_to_the_whole_window_without_the_field():
++    # An older scheduler, or warmup, supplies no num_acceptable_drafts; be
++    # conservative rather than accepting drafts whose mask is unknown.
++    batch = _input_batch(["g"], [3])
++    assert _invalid_rows(batch, ["g"], None) == [1, 2, 3]
++
++
++def test_nothing_without_drafts_or_grammar_requests():
++    batch = _input_batch(["g"], [3])
++    batch.num_draft_tokens = 0
++    assert _invalid_rows(batch, ["g"], [0]) is None
++    assert _invalid_rows(_input_batch(["g"], [3]), [], []) is None
++
++
++def test_unknown_request_is_skipped():
++    batch = _input_batch(["p"], [3])
++    assert _invalid_rows(batch, ["g"], [0]) is None

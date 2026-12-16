@@ -5,88 +5,95 @@
 [![Target GPUs](https://img.shields.io/badge/GPUs-A100_%7C_A800_%7C_RTX_3090_%7C_RTX_A6000-success.svg)](#supported-hardware)
 [![vLLM](https://img.shields.io/badge/Engine-vLLM_V1-orange.svg)](https://github.com/vllm-project/vllm)
 
-**DeepSeek-V4.1 kernels and 1M-context engine optimizations for NVIDIA Ampere (`SM80` / `SM86`) on vLLM V1.**
+**DeepSeek-V4.1-Flash (`1214`) kernels and 512K–1M engine optimizations for NVIDIA Ampere (`SM80` / `SM86`) on vLLM V1.**
 
-DeepInfer-SM80 ports the core ideas of DeepSeek's [`DeepInfer`](https://github.com/deepseek-ai/DeepInfer), which targets Blackwell (`tcgen05`, `TMEM`, CuteDSL), to Ampere GPUs such as the A100, A800, RTX 3090 and RTX A6000. It ships as two vLLM patches plus the equivalent drop-in Python/Triton/TileLang modules.
+DeepInfer-SM80 v0.2 rebases onto [`vllm@87d2ad0e7e80d84105cc927efe0e1af77fd1c70c`](https://github.com/vllm-project/vllm/commit/87d2ad0e7e80d84105cc927efe0e1af77fd1c70c) (`v0.34.1rc1.dev337+g87d2ad0e7`) and targets **`4× 80G` NVIDIA Ampere (`Pure TP=4, EP=1, PP=1`)** with `DSpark K=5` speculative decoding. It ships as `6` ordered topic patches (`patches/01..06`), `77` matching drop-in modules (`vllm_sm80_deepinfer/`), and `4` native `CUDA` / `C++` extensions (`native/`) compiled cleanly for `SM80/SM86` while strictly excluding unverified downstream hacks.
 
-> **Fixed in v0.1.1 (`e2b585f`):** every version from the initial release (2026-10-20) up to that commit can let some layers use another index source's top-k selection on contexts longer than about 512 tokens. A before/after A/B on 8× GA100 64GB (`TP4 × PP2`, `DSpark K=5`) could not tell the two apart in long-context copy fidelity or speed, but the fix restores DeepSeek's reference behaviour, so please update. See [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md).
+> **Upgraded in v0.2.0:** Complete audit & hardware-verified integration (`M0–M6` green on `4× GA100 80G`, hybrid `NV12 + NODE`, `DeepSeek-V4.1-Flash-1214`). See [`docs/AUDIT-REPORT-v0.2.md`](docs/AUDIT-REPORT-v0.2.md) and [`docs/TEST-MATRIX-v0.2.md`](docs/TEST-MATRIX-v0.2.md) for the exact inclusion/blacklist matrix and verified bug fixes.
 
-## Results at a glance
+## Results at a glance (`v0.2`, `4× GA100 80G`, Pure `TP=4` + `DSpark K=5`)
 
-Measured on NVIDIA GA100 64GB (`SM80`, 74 SMs) nodes serving `DeepSeek-V4.1-Flash` with `DSpark K=5` speculative decoding, before the `e2b585f` fix; the before/after A/B showed no measurable change. Kernel speedups are lower on 108-SM A100/A800 parts; full tables, charts and independent runs are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Measured on `4× NVIDIA GA100 80G` (`SM80`, hybrid `NV12 + NODE`, `max_model_len=524288`, `2,128,758`-token GPU KV pool, NUMA-0 THP Engram CPU offload). `VLLM_DSV41_TP4_TOPO=auto` safely resolves hybrid `NV12 + NODE` topologies to `pcie_node` and delivers **`+6.0%` to `+12.5%`** decode throughput over PyNCCL (`nccl`); full comparison in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-**6 GPUs, `TP2 × PP3`: baseline vLLM vs. DeepInfer-SM80**
-
-| Metric | Baseline vLLM | DeepInfer-SM80 | Change |
+| Metric (`DeepSeek-V4.1-Flash-1214`, `TP=4`) | `--topo auto` (`pcie_node`) | `--topo nccl` | Change |
 | :--- | :---: | :---: | :---: |
-| 16K cold prefill | 3,349 tok/s | **4,037 tok/s** | **+20.5%** |
-| 64K cold prefill | 3,627 tok/s | **4,507 tok/s** | **+24.2%** |
-| 64K time-to-first-token | 13.2 s | **10.7 s** | **−18.9%** |
-| 1-stream decode (code) | 151.8 tok/s | **160.8 tok/s** | **+5.9%** |
-| GPU-resident KV capacity | 4.65M tokens | 4.65M tokens | no VRAM overhead |
+| **Decode: Prose (`C = 1`)** | **`157.5 tok/s`** | `145.4 tok/s` | **`+8.3%`** |
+| **Decode: Prose (`C = 8` / `C = 16`)** | **`593.7` / `777.9 tok/s`** | `542.9` / `727.6 tok/s` | **`+9.4%` / `+6.9%`** |
+| **Decode: Code (`C = 1`)** | **`290.0 tok/s`** | `257.8 tok/s` | **`+12.5%`** |
+| **Decode: Code (`C = 8` / `C = 16`)** | **`1,034.3` / `1,520.8 tok/s`** | `999.5` / `1,421.9 tok/s` | **`+3.5%` / `+7.0%`** |
+| **16K Cold Prefill (`cached=0`)** | **`11,081.2 tok/s`** (`1.45 s` TTFT) | — | clean completion |
+| **64K Cold Prefill (`cached=0`)** | **`11,987.2 tok/s`** (`5.33 s` TTFT) | — | clean completion |
+| **Long-Context Verbatim Copy (`478K` tok)** | **`35.35 s` wall** (`478,031` prompt tok) | — | exact needle & verbatim code |
 
-**8 GPUs, `TP4 × PP2`**: 13.3M GPU-resident KV tokens (12.69 full 1M-token contexts), 153–180 tok/s single-stream code decode, 620 tok/s aggregate at 12 streams, ~3,460 tok/s cold prefill.
+*(Historical `v0.1` results on `6×`/`8×` GA100 64GB `TP2×PP3` / `TP4×PP2` and isolated kernel microbenchmarks are preserved in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).)*
 
-**Kernel microbenchmarks** (isolated, verified against the baseline kernels):
+## Quick start (`v0.2`)
 
-| Kernel | Speedup | Accuracy |
-| :--- | :---: | :---: |
-| `_combine_topk_swa_indices_kernel` (`T=1536`) | **22.17×** | bit-exact |
-| `dequantize_and_gather_k_cache` (16K / 48K context) | **4.02× / 7.64×** | bit-exact |
-| `mhc_fused_post_pre_delayed` (`T=12`) | **2.89×** | < 1.9e-3 |
-| `_sparse_attn_decode_kernel` (`B=6..24`) | **2.08–2.14×** | bit-exact |
-| `_sparse_attn_prefill_kernel` (`T=1536`) | **1.17×** | < 4.8e-3 |
+The `6`-patch stack targets upstream vLLM commit [`87d2ad0e7e`](https://github.com/vllm-project/vllm/commit/87d2ad0e7e80d84105cc927efe0e1af77fd1c70c) (`vllm/vllm-openai:nightly-87d2ad0e7`).
 
-## Quick start
-
-The patches target vLLM commit [`79a7108d9a`](https://github.com/vllm-project/vllm/commit/79a7108d9aea27ddab99ce1779290d300b17fc23) (PR [#56201](https://github.com/vllm-project/vllm/pull/56201)) and must be applied in order.
+### Option A: Clean Docker Build (`SM80 / SM86`)
 
 ```bash
-# 1. Check out the exact vLLM base (only reachable through the PR ref)
-git init vllm && cd vllm
-git remote add origin https://github.com/vllm-project/vllm.git
-git fetch --filter=blob:none origin refs/pull/56201/head
-git checkout 79a7108d9aea27ddab99ce1779290d300b17fc23
-cd ..
+docker build \
+  --build-arg MAX_JOBS=16 \
+  -f docker/Dockerfile.sm80 \
+  -t deepinfer-sm80:v0.2-dev .
 
-# 2. Apply both patches (validates the base commit and the result)
-bash Deepinfer-SM80/scripts/apply_patches.sh --vllm-dir vllm
-
-# 3. Build for Ampere only, then check the environment
-cd vllm && TORCH_CUDA_ARCH_LIST="8.0 8.6" pip install -e . --no-build-isolation && cd ..
-python Deepinfer-SM80/scripts/verify_env.py
-
-# 4. Run the kernel microbenchmarks on one GPU
-bash Deepinfer-SM80/scripts/run_microbench_single_gpu.sh
+# Verify GPU runtime & all 4 native extensions on card 0
+docker run --rm --gpus '"device=0"' --entrypoint python3 \
+  -e CUDA_DEVICE_ORDER=PCI_BUS_ID \
+  deepinfer-sm80:v0.2-dev /opt/deepinfer-sm80/scripts/verify_env.py
 ```
 
-Already running an SM80 vLLM tree? Copy the 30 drop-in modules from [`vllm_sm80_deepinfer/`](vllm_sm80_deepinfer/) over your `vllm` package and confirm with `scripts/check_dropin_sync.py`. See [docs/REPRODUCTION.md](docs/REPRODUCTION.md) for the full procedure, the Docker recipe and known pitfalls.
+### Option B: Patch an Upstream vLLM Source Checkout
+
+```bash
+# 1. Check out the exact upstream vLLM base commit
+git clone https://github.com/vllm-project/vllm.git && cd vllm
+git checkout 87d2ad0e7e80d84105cc927efe0e1af77fd1c70c
+cd ..
+
+# 2. Apply all 6 ordered topic patches & verify byte-exact drop-in sync (77 files)
+bash Deepinfer-SM80/scripts/apply_patches.sh --vllm-dir vllm
+python3 Deepinfer-SM80/scripts/check_dropin_sync.py --vllm-dir vllm
+
+# 3. Build the 4 native Ampere extensions into the target vLLM tree
+bash Deepinfer-SM80/scripts/build_native.sh --vllm-dir vllm/vllm --arch "8.0 8.6" --jobs 16
+
+# 4. Run static, CPU unit, and GPU verification checks
+python3 Deepinfer-SM80/scripts/verify_env.py
+PYTHONDONTWRITEBYTECODE=1 pytest -q tests/test_static_guards.py tests/test_topk_source_reuse.py tests/test_unit_core.py
+```
+
+See [docs/REPRODUCTION.md](docs/REPRODUCTION.md) and [`scripts/run_tp4_dev.sh`](scripts/run_tp4_dev.sh) for live serving flags (`VLLM_DSV41_OPT_PROFILE=tp4`, `VLLM_DSV41_TP4_TOPO=auto|pcie_node|nccl`), Engram NUMA THP sizing, and known pitfalls.
 
 ## Supported hardware
 
 | Compute capability | GPUs | Notes |
 | :---: | :--- | :--- |
-| `SM80` | A100 40GB / 80GB, GA100 64GB, A800 40GB / 80GB | 164 KB shared memory per SM |
-| `SM86` | RTX 3090 / 3090 Ti, RTX A6000, A40, A10 | 100 KB shared memory per SM; all kernels use ≤ 48 KB per CTA |
+| `SM80` | A100 40GB / 80GB, GA100 64GB / 80GB, A800 40GB / 80GB | Primary `4× 80G` Pure `TP=4` target (`164 KB` smem/SM) |
+| `SM86` | RTX 3090 / 3090 Ti, RTX A6000, A40, A10 | Supported (`arch 8.6` built in `build_native.sh`) |
 
 ## Documentation
 
 | Document | Contents |
 | :--- | :--- |
-| [KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) | Correctness issues, who is affected, how to update |
-| [CHANGELOG.md](CHANGELOG.md) | Notable changes by date |
-| [REPRODUCTION.md](docs/REPRODUCTION.md) | Base commit and fork lineage, patching, building, verification, pitfalls |
-| [BENCHMARKS.md](docs/BENCHMARKS.md) | End-to-end serving, kernel microbenchmarks, multi-GPU topology comparison |
-| [ARCHITECTURE.md](docs/ARCHITECTURE.md) | Kernel-by-kernel design, forward-pass diagram, repository layout |
-| [01 YOCO prefill compaction](docs/01_YOCO_PREFILL_COMPACTION_SM80.md) | Decoder SWA bounded compaction on `TP2 × PP3` |
-| [02 DSpark MTP](docs/02_DSPARK_MTP_VARLEN_TOPK_SAMPLING_SM80.md) | Variable-length verification, confidence head, top-k drafting |
-| [03 DeepSelect attention](docs/03_DEEPSELECT_ATTENTION_KV_KERNELS_SM80.md) | Sparse MLA, indexer and KV compression kernels |
-| [04 mHC / Engram / MoE](docs/04_MHC_ENGRAM_MOE_ZOS_SM80.md) | Lazy mHC fusion, Engram prefetch, Marlin MoE, zero-overhead scheduling |
-| [05 Topology & 1M context](docs/05_TOPOLOGY_1M_CONTEXT_ANALYSIS_SM80.md) | `TP2 × PP3` vs `PP6` vs `TP4 × PP2` capacity and latency analysis |
+| [AUDIT-REPORT-v0.2.md](docs/AUDIT-REPORT-v0.2.md) | Tier 0–2 inclusion matrix, blacklist enforcement, real-hardware bug fixes, M0–M6 sign-off |
+| [TEST-MATRIX-v0.2.md](docs/TEST-MATRIX-v0.2.md) | Edge-case verification matrix (`M0`–`M6`) |
+| [KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) | Operational notes (`v0.2` hybrid NV12/NODE, heterogeneous SM RNG, `nccl` prefill VRAM, `v0.1.1` top-k fix) |
+| [CHANGELOG.md](CHANGELOG.md) | Release notes by version (`v0.2.0` & `v0.1.x`) |
+| [REPRODUCTION.md](docs/REPRODUCTION.md) | Base commit `87d2ad0e7`, patching, native build, Docker recipe, M0–M6 tests & pitfalls |
+| [BENCHMARKS.md](docs/BENCHMARKS.md) | `v0.2` Pure `TP=4` (`auto`/`pcie_node`/`nccl`) & historical `v0.1` scaling/microbenchmark numbers |
+| [ARCHITECTURE.md](docs/ARCHITECTURE.md) | `v0.2` pure-TP4 architecture, native extensions, collective safety gate, repository layout |
+| [01 YOCO prefill compaction](docs/01_YOCO_PREFILL_COMPACTION_SM80.md) | Historical `v0.1` pillar: Decoder SWA bounded compaction on `TP2 × PP3` |
+| [02 DSpark MTP](docs/02_DSPARK_MTP_VARLEN_TOPK_SAMPLING_SM80.md) | Historical `v0.1` pillar: Variable-length verification, confidence head, top-k drafting |
+| [03 DeepSelect attention](docs/03_DEEPSELECT_ATTENTION_KV_KERNELS_SM80.md) | Historical `v0.1` pillar: Sparse MLA, indexer and KV compression kernels |
+| [04 mHC / Engram / MoE](docs/04_MHC_ENGRAM_MOE_ZOS_SM80.md) | Historical `v0.1` pillar: Lazy mHC fusion, Engram prefetch, Marlin MoE, zero-overhead scheduling |
+| [05 Topology & 1M context](docs/05_TOPOLOGY_1M_CONTEXT_ANALYSIS_SM80.md) | Historical `v0.1` pillar: `TP2 × PP3` vs `PP6` vs `TP4 × PP2` capacity and latency analysis |
 
 ## Credits
 
-Built on [DeepInfer](https://github.com/deepseek-ai/DeepInfer) (DeepSeek), [vLLM](https://github.com/vllm-project/vllm) and the [`haosdent/vllm`](https://github.com/haosdent/vllm/tree/dsv4-flash-a100) SM80 enablement, [TileLang](https://github.com/tile-ai/tilelang), [Triton](https://github.com/triton-lang/triton), [FlashInfer](https://github.com/flashinfer-ai/flashinfer) and [Marlin](https://github.com/IST-DASLab/marlin). To cite this work, use [CITATION.cff](CITATION.cff).
+Built on [DeepInfer](https://github.com/deepseek-ai/DeepInfer) (DeepSeek), [vLLM](https://github.com/vllm-project/vllm), [`haosdent/vllm`](https://github.com/haosdent/vllm/tree/dsv4-flash-a100), [TileLang](https://github.com/tile-ai/tilelang), [Triton](https://github.com/triton-lang/triton), [FlashInfer](https://github.com/flashinfer-ai/flashinfer), and [Marlin](https://github.com/IST-DASLab/marlin). Notice files covering upstream attributions are in [NOTICE](NOTICE). To cite this work, use [CITATION.cff](CITATION.cff).
 
 ## License
 

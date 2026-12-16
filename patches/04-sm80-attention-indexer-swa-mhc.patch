@@ -1,0 +1,1863 @@
+diff --git a/vllm/model_executor/layers/sparse_attn_indexer.py b/vllm/model_executor/layers/sparse_attn_indexer.py
+index ced20cc..578dc33 100644
+--- a/vllm/model_executor/layers/sparse_attn_indexer.py
++++ b/vllm/model_executor/layers/sparse_attn_indexer.py
+@@ -1462,10 +1462,12 @@ class SparseAttnIndexer(CustomOp):
+             if workspace is not None:
+                 self.dcp_direct_topk_max_rows = max_rows
+         if current_platform.is_cuda() and not has_deep_gemm():
+-            raise RuntimeError(
+-                "Sparse Attention Indexer CUDA op requires DeepGEMM support in "
+-                "the current vLLM environment."
+-            )
++            if type(self) is SparseAttnIndexer:
++                raise RuntimeError(
++                    "Sparse Attention Indexer CUDA op requires DeepGEMM support in "
++                    "the current vLLM environment."
++                )
++            logger.warning_once("DeepGEMM unavailable, using subclass indexer.")
+ 
+         if vllm_config.kernel_config.enable_jit_warmup:
+             from vllm.v1.attention.ops.common import (
+diff --git a/vllm/models/deepseek_v4/common/vision.py b/vllm/models/deepseek_v4/common/vision.py
+index 9252518..82c4f19 100644
+--- a/vllm/models/deepseek_v4/common/vision.py
++++ b/vllm/models/deepseek_v4/common/vision.py
+@@ -70,6 +70,35 @@ def get_vision_cos_sin(
+     return _compute_vision_cos_sin(n_h, n_w, dim, theta)
+ 
+ 
++def _restore_cpu(module: nn.Module) -> None:
++    """Finish a partially completed migration and propagate the original error."""
++    try:
++        module.to("cpu")
++    except Exception:
++        # Retry through Module._apply even if a custom .to failed midway.
++        # A second failure is chained. Never report successful initialization.
++        module.cpu()
++        raise
++
++
++def _run_stage(offloaded: bool, module: nn.Module, x: torch.Tensor, *args):
++    """Stage one component under VLLM_DSV41_OFFLOAD_VISION_EMBED.
++
++    The VL loader owns the switch. Use serialized eager inference only.
++    Device moves mutate registered state, so concurrent calls on one tower
++    (including loading weights during inference) are unsupported.
++    """
++    if not offloaded:
++        return module(x, *args)
++    if x.is_cuda and torch.cuda.is_current_stream_capturing():
++        raise RuntimeError("CPU vision staging requires eager encoder execution")
++    try:
++        module.to(x.device)
++        return module(x, *args)
++    finally:
++        _restore_cpu(module)
++
++
+ class DeepseekV4RMSNorm(nn.Module):
+     def __init__(self, dim: int, eps: float = 1e-6):
+         super().__init__()
+@@ -221,6 +250,11 @@ class DeepseekV4ViT(nn.Module):
+             ]
+         )
+         self.norm = DeepseekV4RMSNorm(config.vision_dim)
++        self._cpu_offloaded: bool = False
++
++    def offload_to_cpu(self) -> None:
++        _restore_cpu(self)
++        self._cpu_offloaded = True
+ 
+     def enable_mm_device_normalize(self) -> None:
+         self.patch_embed.input_norm = FusedMMInputNorm(
+@@ -232,13 +266,13 @@ class DeepseekV4ViT(nn.Module):
+     def forward(
+         self, patches: torch.Tensor, n_vit_h: int, n_vit_w: int
+     ) -> torch.Tensor:
+-        x = self.patch_embed(patches)
++        x = _run_stage(self._cpu_offloaded, self.patch_embed, patches)
+         cos, sin = get_vision_cos_sin(n_vit_h, n_vit_w, self.rope_dim, self.rope_theta)
+         cos = async_tensor_h2d(cos, x.device)
+         sin = async_tensor_h2d(sin, x.device)
+         for block in self.blocks:
+-            x = block(x, cos, sin)
+-        return self.norm(x)
++            x = _run_stage(self._cpu_offloaded, block, x, cos, sin)
++        return _run_stage(self._cpu_offloaded, self.norm, x)
+ 
+     def forward_packed(
+         self,
+@@ -251,10 +285,10 @@ class DeepseekV4ViT(nn.Module):
+         """Varlen path for encoder CUDA graphs: multiple images packed along
+         rows, per-image attention via `cu_seqlens`, RoPE tables precomputed
+         on device. Pure-tensor (no host reads, no H2D), safe to capture."""
+-        x = self.patch_embed(patches)
++        x = _run_stage(self._cpu_offloaded, self.patch_embed, patches)
+         for block in self.blocks:
+-            x = block(x, cos, sin, cu_seqlens, max_seqlen)
+-        return self.norm(x)
++            x = _run_stage(self._cpu_offloaded, block, x, cos, sin, cu_seqlens, max_seqlen)
++        return _run_stage(self._cpu_offloaded, self.norm, x)
+ 
+     def build_packed_vit_metadata(
+         self,
+@@ -380,13 +414,19 @@ class DeepseekV4Aligner(nn.Module):
+             disable_tp=use_data_parallel,
+         )
+ 
++        self._cpu_offloaded: bool = False
++
++    def offload_to_cpu(self) -> None:
++        _restore_cpu(self)
++        self._cpu_offloaded = True
++
+     def forward(self, x: torch.Tensor, n_vit_h: int, n_vit_w: int) -> torch.Tensor:
+         r = self.downsample_ratio
+         x = x.view(n_vit_h, n_vit_w, -1).permute(2, 0, 1)
+         x = F.pad(x, (0, -n_vit_w % r, 0, -n_vit_h % r))
+         x = F.unfold(x.unsqueeze(0), r, stride=r).squeeze(0).transpose(0, 1)
+-        hidden, _ = self.w1(x)
+-        out, _ = self.w2(F.gelu(hidden))
++        hidden, _ = _run_stage(self._cpu_offloaded, self.w1, x)
++        out, _ = _run_stage(self._cpu_offloaded, self.w2, F.gelu(hidden))
+         return out
+ 
+     def forward_packed(
+@@ -403,11 +443,26 @@ class DeepseekV4Aligner(nn.Module):
+         are transposed before flattening).
+         """
+         gathered = vision_spatial_merge(x, merge_idx, merge_mask)
+-        hidden, _ = self.w1(gathered)
+-        out, _ = self.w2(F.gelu(hidden))
++        hidden, _ = _run_stage(self._cpu_offloaded, self.w1, gathered)
++        out, _ = _run_stage(self._cpu_offloaded, self.w2, F.gelu(hidden))
+         return out
+ 
+ 
++def offload_vision_to_cpu(
++    vision_model: DeepseekV4ViT, aligner: DeepseekV4Aligner
++) -> None:
++    """Offload both towers after loading, even if the first transfer fails.
++
++    The VL loader should call this once after loading both towers when
++    VLLM_DSV41_OFFLOAD_VISION_EMBED=1. Propagate either error so a partially
++    initialized model cannot be served. Only serialized eager calls may follow.
++    """
++    try:
++        vision_model.offload_to_cpu()
++    finally:
++        aligner.offload_to_cpu()
++
++
+ def encode_images(
+     vision_model: DeepseekV4ViT,
+     aligner: DeepseekV4Aligner,
+@@ -431,7 +486,11 @@ def encode_images(
+     """
+     sizes = [h * w for h, w in vit_grid]
+     attn_backend = vision_model.blocks[0].attn.attn.attn_backend
+-    if len(vit_grid) == 1 or attn_backend != AttentionBackendEnum.FLASH_ATTN:
++    if (
++        vision_model._cpu_offloaded
++        or len(vit_grid) == 1
++        or attn_backend != AttentionBackendEnum.FLASH_ATTN
++    ):
+         return [
+             aligner(vision_model(item, h, w), h, w)
+             for item, (h, w) in zip(patches.split(sizes), vit_grid, strict=True)
+diff --git a/vllm/models/deepseek_v4/nvidia/model.py b/vllm/models/deepseek_v4/nvidia/model.py
+index 6d44eb2..4b5e692 100644
+--- a/vllm/models/deepseek_v4/nvidia/model.py
++++ b/vllm/models/deepseek_v4/nvidia/model.py
+@@ -187,6 +187,26 @@ class DeepseekV4MLP(nn.Module):
+             self.act_fn = SiluAndMul()
+ 
+     def forward(self, x):
++        if getattr(self.gate_up_proj, "_dense_mxfp8_ok", False):
++            from vllm.model_executor.kernels.linear.mxfp8 import dsv41_dense_mxfp8
++
++            act = self.act_fn
++            if (
++                isinstance(act, SiluAndMulWithClamp)
++                and act.alpha == 1.0
++                and act.beta == 0.0
++            ):
++                fused = dsv41_dense_mxfp8.try_apply_swiglu(
++                    x, self.gate_up_proj, act.swiglu_limit
++                )
++                if fused is not None:
++                    x, _ = self.down_proj(fused)
++                    return x
++            elif type(act) is SiluAndMul:
++                fused = dsv41_dense_mxfp8.try_apply_swiglu(x, self.gate_up_proj, 0.0)
++                if fused is not None:
++                    x, _ = self.down_proj(fused)
++                    return x
+         gate_up, _ = self.gate_up_proj(x)
+         x = self.act_fn(gate_up)
+         x, _ = self.down_proj(x)
+diff --git a/vllm/models/deepseek_v41/amd/rocm.py b/vllm/models/deepseek_v41/amd/rocm.py
+index 0aa8780..006a664 100644
+--- a/vllm/models/deepseek_v41/amd/rocm.py
++++ b/vllm/models/deepseek_v41/amd/rocm.py
+@@ -634,8 +634,15 @@ class DeepseekV41RocmMxfp4Indexer(DeepseekV4Indexer):
+         indexer_weights: torch.Tensor,
+         positions: torch.Tensor,
+         rotary_emb: torch.nn.Module,
++        *,
++        precomputed_index_q: torch.Tensor | None = None,
+     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+-        q = self._wq_b_proj(qr, qr_scale).view(-1, self.n_head, self.head_dim)
++        q_raw = (
++            precomputed_index_q
++            if precomputed_index_q is not None
++            else self._wq_b_proj(qr, qr_scale)
++        )
++        q = q_raw.view(-1, self.n_head, self.head_dim)
+         (q, q_scale), weights = rocm_mxfp4_indexer_q_quant(
+             positions,
+             q,
+diff --git a/vllm/models/deepseek_v41/attention.py b/vllm/models/deepseek_v41/attention.py
+index a5823da..6bdbc2d 100644
+--- a/vllm/models/deepseek_v41/attention.py
++++ b/vllm/models/deepseek_v41/attention.py
+@@ -3,6 +3,7 @@
+ """DeepseekV4 MLA Attention Layer"""
+ 
+ import math
++import os
+ from abc import ABC, abstractmethod
+ from collections.abc import Callable
+ from functools import cached_property
+@@ -175,6 +176,32 @@ def _pad_interleaved_q(q: torch.Tensor, out: torch.Tensor) -> DispatchSpec:
+     )
+ 
+ 
++def _fused_wqb_idx_enabled() -> bool:
++    return os.environ.get("VLLM_DSV41_FUSED_WQB_IDX", "0") == "1"
++
++
++class _FusedWqBIdxHolder:
++    """Lightweight holder for fused (wq_b + indexer.wq_b) Marlin MXFP8 weights."""
++
++    def __init__(
++        self,
++        size_k: int,
++        n1: int,
++        n2: int,
++        weight: torch.Tensor,
++        weight_scale: torch.Tensor,
++        workspace: torch.Tensor | None = None,
++    ) -> None:
++        self.input_size_per_partition = size_k
++        self.output_size_per_partition = n1 + n2
++        self.n1 = n1
++        self.n2 = n2
++        self.weight = weight
++        self.weight_scale = weight_scale
++        self.workspace = workspace
++        self._dense_mxfp8_ok = False
++
++
+ def _replace_layer_index(prefix: str, layer_id: int) -> str:
+     """Swap the layer index inside a `...layers.<idx>...` prefix."""
+     new_prefix, n = re.subn(r"\.layers\.\d+\.", f".layers.{layer_id}.", prefix)
+@@ -772,6 +799,113 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
+ 
+                 _COMBINE_TOPK_SWA_INDICES_KERNEL.register_warmup()
+ 
++        # VLLM_DSV41_FUSED_WQB_IDX=1 (default off): populated in
++        # process_weights_after_loading on index-source layers.
++        self._wq_b_idx_fused: bool = False
++        self._wq_b_idx_layer: _FusedWqBIdxHolder | None = None
++        self.register_buffer("_wq_b_idx_weight", None, persistent=False)
++        self.register_buffer("_wq_b_idx_scale", None, persistent=False)
++
++    def process_weights_after_loading(
++        self, act_dtype: torch.dtype | None = None
++    ) -> None:
++        del act_dtype
++        if (
++            not _fused_wqb_idx_enabled()
++            or self._wq_b_idx_fused
++            or self.indexer is None
++        ):
++            return
++        from vllm.model_executor.utils import (
++            is_weights_pre_processed,
++            replace_parameter,
++        )
++
++        if is_weights_pre_processed():
++            return
++        from vllm.model_executor.kernels.linear.mxfp8 import dsv41_dense_mxfp8
++        from vllm.model_executor.kernels.linear.mxfp8.marlin import (
++            MarlinMxfp8LinearKernel,
++        )
++
++        qm1 = getattr(self.wq_b, "quant_method", None)
++        qm2 = getattr(self.indexer.wq_b, "quant_method", None)
++        k1 = getattr(qm1, "kernel", None)
++        k2 = getattr(qm2, "kernel", None)
++        if not (
++            isinstance(k1, MarlinMxfp8LinearKernel)
++            and isinstance(k2, MarlinMxfp8LinearKernel)
++        ):
++            return
++
++        size_k = self.wq_b.input_size_per_partition
++        n1 = self.wq_b.output_size_per_partition
++        n2 = self.indexer.wq_b.output_size_per_partition
++        if (
++            size_k != self.indexer.wq_b.input_size_per_partition
++            or size_k % 128 != 0
++            or n1 % 64 != 0
++            or n2 % 64 != 0
++            or getattr(self.wq_b, "bias", None) is not None
++            or getattr(self.indexer.wq_b, "bias", None) is not None
++            or self.wq_b.weight.shape != (size_k // 16, 4 * n1)
++            or self.indexer.wq_b.weight.shape != (size_k // 16, 4 * n2)
++            or self.wq_b.weight_scale.shape != (size_k // 32, n1)
++            or self.indexer.wq_b.weight_scale.shape != (size_k // 32, n2)
++        ):
++            return
++
++        dev = self.wq_b.weight.device
++        scale_dtype = self.wq_b.weight_scale.dtype
++        workspace = getattr(self.wq_b, "workspace", None)
++
++        # Stage repacked Marlin weights/scales through CPU RAM and free both
++        # separate GPU tensors BEFORE allocating the concatenated GPU tensor so
++        # both peak and resident GPU HBM increase by 0 bytes.
++        w1_cpu = self.wq_b.weight.data.cpu()
++        w2_cpu = self.indexer.wq_b.weight.data.cpu()
++        s1_cpu = self.wq_b.weight_scale.data.view(torch.uint8).cpu()
++        s2_cpu = self.indexer.wq_b.weight_scale.data.view(torch.uint8).cpu()
++
++        empty_w = torch.empty(0, dtype=torch.int32, device=dev)
++        empty_s = torch.empty(0, dtype=torch.uint8, device=dev).view(scale_dtype)
++        replace_parameter(self.wq_b, "weight", empty_w)
++        replace_parameter(self.wq_b, "weight_scale", empty_s)
++        replace_parameter(self.indexer.wq_b, "weight", empty_w.clone())
++        replace_parameter(self.indexer.wq_b, "weight_scale", empty_s.clone())
++        self.wq_b.weight.data = empty_w
++        self.wq_b.weight_scale.data = empty_s
++        self.indexer.wq_b.weight.data = empty_w.clone()
++        self.indexer.wq_b.weight_scale.data = empty_s.clone()
++        if hasattr(self.indexer.wq_b, "workspace"):
++            self.indexer.wq_b.workspace = torch.empty(0, dtype=torch.int32, device=dev)
++
++        w_fused_cpu = torch.cat([w1_cpu, w2_cpu], dim=1)
++        s_fused_cpu = torch.cat([s1_cpu, s2_cpu], dim=1)
++        del w1_cpu, w2_cpu, s1_cpu, s2_cpu
++
++        s_fused_gpu = s_fused_cpu.to(device=dev).view(scale_dtype)
++        del s_fused_cpu
++
++        holder = _FusedWqBIdxHolder(
++            size_k=size_k,
++            n1=n1,
++            n2=n2,
++            weight=empty_w,
++            weight_scale=s_fused_gpu,
++            workspace=workspace,
++        )
++        w_fused_gpu = w_fused_cpu.to(device=dev)
++        del w_fused_cpu
++        holder.weight = w_fused_gpu
++        # Prepare after binding the final packed weight+scale pair so eligibility
++        # checks validate the live immutable tensors.
++        dsv41_dense_mxfp8.prepare(holder)
++        self._wq_b_idx_weight = w_fused_gpu
++        self._wq_b_idx_scale = s_fused_gpu
++        self._wq_b_idx_layer = holder
++        self._wq_b_idx_fused = True
++
+     def forward(
+         self,
+         positions: torch.Tensor,
+@@ -865,7 +999,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
+         else:
+             gemm_rs.warn_incompatible_projection()
+ 
+-    def _wo_b_proj(self, z: torch.Tensor | QuantizedActivation) -> torch.Tensor:
++    def _wo_b_proj(
++        self,
++        z: torch.Tensor | QuantizedActivation,
++        out: torch.Tensor | None = None,
++    ) -> torch.Tensor:
+         """Apply `wo_b`; with GEMM-RS bound, also reduce-scatter the result.
+ 
+         Every `_o_proj` implementation projects through this so the decoder
+@@ -874,7 +1012,39 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
+         unreduced TP partial.
+         """
+         if self.gemm_rs is None:
+-            return self.wo_b(z)
++            if (
++                out is not None
++                and isinstance(z, torch.Tensor)
++                and z.shape[0] >= 768
++                and not self.wo_b.reduce_results
++                and getattr(self.wo_b, "bias", None) is None
++                and hasattr(self.wo_b, "weight_scale")
++                and os.environ.get("VLLM_DSV41_PREFILL_MXFP8_CUBLAS", "0") == "1"
++                and not torch.cuda.is_current_stream_capturing()
++            ):
++                from vllm.model_executor.layers.quantization.utils.marlin_utils_fp8 import (
++                    apply_mxfp8_marlin_linear,
++                )
++
++                res = apply_mxfp8_marlin_linear(
++                    input=z,
++                    weight=self.wo_b.weight,
++                    weight_scale=self.wo_b.weight_scale,
++                    workspace=getattr(self.wo_b, "workspace", None),
++                    size_n=self.wo_b.output_size_per_partition,
++                    size_k=self.wo_b.input_size_per_partition,
++                    bias=None,
++                    out=out,
++                    prepared_layer=self.wo_b,
++                )
++                if res.data_ptr() != out.data_ptr():
++                    out.copy_(res)
++                return out
++            res = self.wo_b(z)
++            if out is not None:
++                out.copy_(res)
++                return out
++            return res
+         if isinstance(z, torch.Tensor) and self.gemm_rs.should_run(z):
+             return self.gemm_rs.apply(z, self.wo_b)
+         # Small batches stay on the unfused path, which is faster there.
+@@ -956,10 +1126,15 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
+         compressor = self.compressor
+         aux_streams = self.aux_stream_list
+ 
++        precomputed_index_q: torch.Tensor | None = None
++
+         def project_query_and_cache_kv() -> torch.Tensor:
+-            q = self._wq_b_proj(qr, qr_scale).view(
+-                -1, self.n_local_heads, self.head_dim
+-            )
++            nonlocal precomputed_index_q
++            if self._wq_b_idx_fused:
++                q_raw, precomputed_index_q = self._wq_b_idx_proj(qr, qr_scale)
++            else:
++                q_raw = self._wq_b_proj(qr, qr_scale)
++            q = q_raw.view(-1, self.n_local_heads, self.head_dim)
+             return self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
+ 
+         index_q: torch.Tensor | None = None
+@@ -1007,6 +1182,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
+                 qr_scale,
+                 cache_latent=cache_latent,
+                 cache_positions=cache_positions,
++                precomputed_index_q=precomputed_index_q,
+             )
+ 
+         if compressor is not None:
+@@ -1054,6 +1230,68 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
+         assert qr_scale is None, "ROCm-only path"
+         return self.wq_b(qr)
+ 
++    def _wq_b_idx_proj(
++        self,
++        qr: torch.Tensor | QuantizedActivation,
++        qr_scale: torch.Tensor | None = None,
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        """Fused wq_b + indexer.wq_b projection returning contiguous (q, idx_q)."""
++        assert qr_scale is None, "ROCm-only path"
++        assert isinstance(qr, torch.Tensor)
++        holder = self._wq_b_idx_layer
++        weight = self._wq_b_idx_weight
++        weight_scale = self._wq_b_idx_scale
++        assert holder is not None and weight is not None and weight_scale is not None
++        n1, n2 = holder.n1, holder.n2
++        size_k = holder.input_size_per_partition
++        if getattr(holder, "_dense_mxfp8_ok", False):
++            from vllm.model_executor.kernels.linear.mxfp8 import dsv41_dense_mxfp8
++
++            split_out = dsv41_dense_mxfp8.try_apply_split(
++                qr, weight, weight_scale, n1, n2, size_k, prepared_layer=holder
++            )
++            if split_out is not None:
++                return split_out
++        from vllm.model_executor.layers.quantization.utils.marlin_utils_fp8 import (
++            apply_mxfp8_marlin_linear,
++            get_dequant_mxfp8_scratch,
++        )
++
++        qr_2d = qr.reshape(-1, size_k)
++        if (
++            qr_2d.shape[0] >= 768
++            and qr_2d.dtype == torch.bfloat16
++            and os.environ.get("VLLM_DSV41_PREFILL_MXFP8_CUBLAS", "0") == "1"
++            and not torch.cuda.is_current_stream_capturing()
++        ):
++            from vllm.model_executor.layers.fused_moe.dsv4_mxfp4_decode import _ops_r2
++
++            r2 = _ops_r2()
++            if r2 is not None and hasattr(r2, "dequant_marlin_mxfp8"):
++                w_bf16, cached = get_dequant_mxfp8_scratch(
++                    qr.device, n1 + n2, size_k, weight, weight_scale
++                )
++                if not cached:
++                    r2.dequant_marlin_mxfp8(
++                        weight, weight_scale, w_bf16, n1 + n2, size_k
++                    )
++                lead = qr.shape[:-1]
++                q = torch.mm(qr_2d, w_bf16[:n1].t()).reshape(lead + (n1,))
++                idx_q = torch.mm(qr_2d, w_bf16[n1:].t()).reshape(lead + (n2,))
++                return q, idx_q
++
++        out = apply_mxfp8_marlin_linear(
++            input=qr,
++            weight=weight,
++            weight_scale=weight_scale,
++            workspace=holder.workspace,
++            size_n=n1 + n2,
++            size_k=size_k,
++            bias=None,
++            prepared_layer=holder,
++        )
++        return out[..., :n1].contiguous(), out[..., n1:].contiguous()
++
+     def _run_parallel_input_projections(
+         self, hidden_states: torch.Tensor
+     ) -> tuple[
+@@ -1639,13 +1877,19 @@ class DeepseekV4Indexer(nn.Module):
+         indexer_weights: torch.Tensor,
+         positions: torch.Tensor,
+         rotary_emb: nn.Module,
++        *,
++        precomputed_index_q: torch.Tensor | None = None,
+     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+         """Build the indexer queries: wq_b over qr plus fused RoPE/quant.
+ 
+         Split out so the ROCm layer can schedule it apart from
+         `_produce_k` (e.g. on an aux stream once `qr` is ready).
+         """
+-        q = self._wq_b_proj(qr, qr_scale)
++        q = (
++            precomputed_index_q
++            if precomputed_index_q is not None
++            else self._wq_b_proj(qr, qr_scale)
++        )
+         q = q.view(-1, self.n_head, self.head_dim)
+         q_quant, weights = fused_indexer_q_rope_quant(
+             positions,
+@@ -1674,6 +1918,7 @@ class DeepseekV4Indexer(nn.Module):
+         *,
+         cache_latent: torch.Tensor | None = None,
+         cache_positions: torch.Tensor | None = None,
++        precomputed_index_q: torch.Tensor | None = None,
+     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+         if cache_latent is None:
+             cache_latent = latent
+@@ -1711,7 +1956,14 @@ class DeepseekV4Indexer(nn.Module):
+             # (skip_k_cache_insert=True).
+             self._produce_k(cache_latent, cache_positions, rotary_emb)
+ 
+-        return self.forward_q(qr, qr_scale, indexer_weights, positions, rotary_emb)
++        return self.forward_q(
++            qr,
++            qr_scale,
++            indexer_weights,
++            positions,
++            rotary_emb,
++            precomputed_index_q=precomputed_index_q,
++        )
+ 
+     def _wq_b_proj(
+         self,
+@@ -1729,6 +1981,8 @@ def autotune_indexer_wq_b(model: nn.Module, num_tokens: int) -> None:
+     """Short-context dummy runs skip wq_b, so tune it directly."""
+     for module in model.modules():
+         if isinstance(module, DeepseekV4Indexer):
++            if module.wq_b.weight.numel() == 0:
++                continue
+             # Run every wq_b: FlashInfer keys on op, runner, shapes and dtype,
+             # and skips profiling on a cache hit, so duplicates are cheap.
+             qr = torch.randn(
+diff --git a/vllm/models/deepseek_v41/nvidia/ops/mhc.py b/vllm/models/deepseek_v41/nvidia/ops/mhc.py
+index aef8446..9193343 100644
+--- a/vllm/models/deepseek_v41/nvidia/ops/mhc.py
++++ b/vllm/models/deepseek_v41/nvidia/ops/mhc.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Dispatch DSV4.1 mHC operations and overlap coefficient generation."""
+ 
++import os
+ from functools import cache, partial
+ from typing import TYPE_CHECKING, cast
+ 
+@@ -65,7 +66,7 @@ def supports_mhc_overlap(vllm_config: VllmConfig) -> bool:
+ 
+ # The SM80 mHC kernels (specialized_decode/ampere/mhc.py) take boundaries of
+ # up to this many rows; larger ones keep the TileLang kernels.
+-AMPERE_MHC_MAX_TOKENS = 256
++AMPERE_MHC_MAX_TOKENS = 576
+ # SM90 runs the same kernels up to this many rows, with the coefficients on
+ # CUDA cores (see ``_uses_mma``): on H100 at TP8 with five draft tokens they
+ # beat the stock boundary, whose projection runs on DeepGEMM's tensor-core
+@@ -375,21 +376,21 @@ def init_mhc_all_reduce(vllm_config: VllmConfig) -> None:
+ def supports_ampere_all_reduce(vllm_config: VllmConfig) -> bool:
+     """Whether the SM80 mHC boundaries take the TP all-reduce with their own
+     kernel (`AmpereAllReduce`, a two-shot all-reduce that stores through
+-    peer mappings): on SM80, which has no NVLink multicast, at TP 2, 4 or 8
+-    where vLLM's custom all-reduce runs, so the GPUs are fully connected
+-    with peer access."""
++    peer mappings): on SM80 at TP4 over full NVLink (`ca_comm`) or
++    opted-in full PCIe P2P (`VLLM_DSV41_AMPERE_PCIE_COLLECTIVES=1`)."""
+     parallel = vllm_config.parallel_config
+     config = vllm_config.model_config.hf_config
+     tp_size = parallel.tensor_parallel_size
+     if (
+         not current_platform.is_device_capability(80)
+-        or tp_size not in (2, 4, 8)
++        or tp_size != 4
+         or parallel.enable_expert_parallel
+         or config.hidden_size % (8 * tp_size)
+     ):
+         return False
+-    comm = cast("CudaCommunicator", get_tp_group().device_communicator).ca_comm
+-    return comm is not None and not comm.disabled and comm.fully_connected
++    from ..specialized_decode.ampere.all_reduce import ampere_peer_topology
++
++    return ampere_peer_topology() is not None
+ 
+ 
+ def init_ampere_all_reduce(vllm_config: VllmConfig) -> None:
+@@ -397,19 +398,39 @@ def init_ampere_all_reduce(vllm_config: VllmConfig) -> None:
+     so every rank must call it, and only when `supports_ampere_all_reduce`
+     holds."""
+     global _ampere_all_reduce
+-    from ..specialized_decode.ampere.all_reduce import AmpereAllReduce
++    from ..specialized_decode.ampere.all_reduce import (
++        AmpereAllReduce,
++        ampere_peer_topology,
++        default_ampere_ar_capacity,
++        default_ampere_ar_oneshot_max_rows,
++        default_ampere_ar_ring_min_rows,
++    )
+ 
+     group = get_tp_group()
+     config = vllm_config.model_config.hf_config
++    topo = ampere_peer_topology()
++    assert topo is not None
++    capacity = default_ampere_ar_capacity(topo)
++    oneshot_capacity = default_ampere_ar_oneshot_max_rows(topo)
++    ring_min_rows = default_ampere_ar_ring_min_rows(topo)
++    top_k = config.num_experts_per_tok
+     _ampere_all_reduce = AmpereAllReduce(
+         group.device_group,
+         config.hidden_size,
+         group.device,
+-        top_k=config.num_experts_per_tok,
++        capacity=capacity,
++        top_k=top_k,
++        oneshot_capacity=oneshot_capacity,
++        ring_min_rows=ring_min_rows,
++        use_recdouble_oneshot=(topo == "pcie_node"),
+     )
+     logger.info_once(
+-        "DSV4.1 mHC: CuTe DSL two-shot Lamport all-reduce for up to %d tokens.",
++        "DSV4.1 mHC: CuTe DSL Lamport all-reduce (%s) for up to %d tokens "
++        "(oneshot <= %d, ring >= %d).",
++        topo,
+         _ampere_all_reduce.capacity,
++        _ampere_all_reduce.oneshot_capacity,
++        _ampere_all_reduce.ring_min_rows,
+     )
+ 
+ 
+@@ -800,9 +821,81 @@ def mhc_shifted_post_pre(
+ 
+     assert isinstance(x, torch.Tensor)
+     if _split_projection(residual, residual.shape[1] * residual.shape[2], norm_weight):
+-        # SM80 prefill: the stock post kernel, then the split-k projection
+-        # and the stock epilogue.
++        # SM80 prefill: fuse post + collapse + RMSNorm in Ampere CuTe DSL
++        # `mhc_post_collapse`, then split-k `mhc_projection` + stats-only
++        # Sinkhorn epilogue (eliminates the redundant residual read in
++        # MHC_PRE_NORM_KERNEL and beats TileLang by ~1.11x).
+         assert norm_weight is not None
++        from vllm.model_executor.kernels.mhc.warmup import MHC_PRE_NORM_KERNEL
++
++        from ..specialized_decode.ampere.mhc import (
++            mhc_post_collapse,
++            supports as ampere_mhc_supports,
++        )
++        from ..specialized_decode.ampere.mhc_projection import mhc_projection
++
++        num_tokens, hc_mult, hidden_size = residual.shape
++        if (
++            ampere_mhc_supports(1, hidden_size, hc_mult)
++            and os.environ.get("VLLM_DSV41_PREFILL_AMPERE_MHC", "0") == "1"
++        ):
++            residual, layer_input, aux = mhc_post_collapse(
++                x.contiguous(),
++                residual,
++                post_layer_mix.reshape(num_tokens, hc_mult).contiguous(),
++                comb_res_mix,
++                pre_mix,
++                norm_weight,
++                norm_eps,
++                capture_aux,
++            )
++            mixes, sqrsum = mhc_projection(
++                residual.view(num_tokens, hc_mult * hidden_size), fn
++            )
++            next_pre_mix = torch.empty(
++                num_tokens, hc_mult, dtype=torch.float32, device=residual.device
++            )
++            post = torch.empty_like(next_pre_mix)
++            comb = torch.empty(
++                num_tokens,
++                hc_mult * hc_mult,
++                dtype=torch.float32,
++                device=residual.device,
++            )
++            MHC_PRE_NORM_KERNEL(
++                mixes,
++                sqrsum,
++                hc_scale,
++                hc_base,
++                residual,
++                post,
++                comb,
++                layer_input,
++                norm_weight,
++                pre_mix if pre_mix is not None else post,
++                next_pre_mix,
++                aux if capture_aux else layer_input,
++                hidden_size=hidden_size,
++                rms_eps=rms_eps,
++                hc_pre_eps=hc_pre_eps,
++                hc_sinkhorn_eps=hc_sinkhorn_eps,
++                hc_post_mult_value=hc_post_mult_value,
++                sinkhorn_repeat=sinkhorn_repeat,
++                norm_eps=norm_eps,
++                hc_mult=hc_mult,
++                use_pre_mix_in=pre_mix is not None,
++                save_pre_mix=True,
++                rms_numel=hc_mult * hidden_size,
++                split_mode="stats",
++            )
++            return (
++                residual,
++                post.unsqueeze(-1),
++                comb.view(num_tokens, hc_mult, hc_mult),
++                layer_input,
++                next_pre_mix,
++                aux,
++            )
+         residual = mhc_post_tilelang(x, residual, post_layer_mix, comb_res_mix)
+         return residual, *_mhc_pre_split(
+             residual,
+diff --git a/vllm/models/deepseek_v41/nvidia/quantization.py b/vllm/models/deepseek_v41/nvidia/quantization.py
+index c860e98..22f1beb 100644
+--- a/vllm/models/deepseek_v41/nvidia/quantization.py
++++ b/vllm/models/deepseek_v41/nvidia/quantization.py
+@@ -55,12 +55,25 @@ logger = init_logger(__name__)
+ def mxfp8_linear_as_bf16() -> bool:
+     """Whether the MXFP8 linear layers run as BF16 GEMMs: on A100 (SM80) and
+     H100 (SM90), whose MXFP8 kernels (Marlin, Humming) are slower than cuBLAS
+-    on the weights dequantized once at load at decode sizes. SM80 always does
+-    (its attention reads the BF16 `wo_a` weight); SM90 only when no MXFP8
+-    linear backend is requested explicitly and not at TP1, where every rank
+-    holds whole dense layers and the BF16 copy and the GEMV's packed copy cost
+-    12.4 GiB per GPU for DeepSeek-V4.1-Flash, against about 1% of decode time."""
++    on the weights dequantized once at load at decode sizes. SM80 opts out when
++    1x-HBM dense MXFP8 (`VLLM_DSV41_DENSE_MXFP8*` or
++    `VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD=0`) is requested so weights stay 1x
++    Marlin MXFP8 (`wo_a` as 1x FP8 via `thin_woa_mxfp8`) instead of allocating
++    both a 2x BF16 copy and a 1x packed GEMV copy (3x HBM); SM90 only when no
++    MXFP8 linear backend is requested explicitly and not at TP1, where every
++    rank holds whole dense layers and the BF16 + packed GEMV copies cost
++    12.4 GiB per GPU for DeepSeek-V4.1-Flash."""
+     if current_platform.is_device_capability(80):
++        import os
++
++        import vllm.envs as envs
++
++        if (
++            os.environ.get("VLLM_DSV41_DENSE_MXFP8_DECODE", "0") == "1"
++            or os.environ.get("VLLM_DSV41_DENSE_MXFP8", "0") == "1"
++            or not envs.VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD
++        ):
++            return False
+         return True
+     if not current_platform.is_device_capability(90):
+         return False
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/attention.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/attention.py
+index 664b417..01cf312 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/attention.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/attention.py
+@@ -149,28 +149,66 @@ class DeepseekV41AmpereAttention(DeepseekV4Attention):
+         """The index K cache with the SM80 indexer metadata."""
+         return AmpereIndexerCache
+ 
++    def process_weights_after_loading(
++        self, act_dtype: torch.dtype | None = None
++    ) -> None:
++        super().process_weights_after_loading(act_dtype)
++        weight = self.wo_a.weight
++        if isinstance(weight, torch.Tensor) and weight.element_size() == 1 and weight.is_cuda:
++            from vllm.v1.attention.ops.dsv41_thin_woa import (
++                _scale_bf16_ok,
++                prepare_woa_mxfp8_marlin,
++                warmup_thin_woa_mxfp8,
++            )
++
++            if not prepare_woa_mxfp8_marlin(self.wo_a, self.n_local_groups):
++                _scale_bf16_ok(self.wo_a.weight_scale)
++                warmup_thin_woa_mxfp8(weight.device, self.n_local_groups)
++
+     def _o_proj(
+         self,
+         attn_out: "torch.Tensor | QuantizedActivation",
+         positions: torch.Tensor,
++        out: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+-        """`wo_a` per head group as a BF16 batched GEMM, then `wo_b`.
++        """`wo_a` per head group (1x MXFP8 thin GEMM or BF16 batched GEMM), then `wo_b`.
+ 
+-        `forward_mqa` already applied the inverse RoPE. `wo_a` is the
+-        MXFP8 emulation kernel's BF16 weight `[groups * o_lora_rank, K]`.
++        `forward_mqa` already applied the inverse RoPE. `wo_a` is either the
++        1-byte MXFP8 weight `[groups * o_lora_rank, K]` (register-dequantized
++        in `thin_woa_mxfp8`), its in-place Marlin-8bit repack (`thin_woa_marlin`),
++        or the BF16 weight dequantized at load.
+         """
++        import os
++
+         assert isinstance(attn_out, torch.Tensor)
+         weight = self.wo_a.weight
+         assert isinstance(weight, torch.Tensor)
+-        assert weight.dtype == torch.bfloat16, (
+-            "the SM80 wo_a needs the BF16 weight the MXFP8 emulation kernel "
+-            "dequantizes at load (VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD=1)"
+-        )
+         num_tokens = attn_out.shape[0]
+         groups = self.n_local_groups
++        if getattr(self.wo_a, "_woa_marlin", False):
++            from vllm.v1.attention.ops.dsv41_thin_woa import thin_woa_marlin
++
++            o = attn_out.view(num_tokens, groups, -1)
++            z = thin_woa_marlin(o, weight, self.wo_a.weight_scale)
++            return self._wo_b_proj(z.reshape(num_tokens, -1), out=out)
++        if weight.element_size() == 1:
++            from vllm.v1.attention.ops.dsv41_thin_woa import thin_woa_mxfp8
++
++            o = attn_out.view(num_tokens, groups, -1)
++            z = thin_woa_mxfp8(o, weight, self.wo_a.weight_scale)
++            return self._wo_b_proj(z.reshape(num_tokens, -1), out=out)
++        assert weight.dtype == torch.bfloat16, (
++            "the SM80 wo_a needs either 1-byte MXFP8 weight or BF16 weight"
++        )
++        if os.environ.get("VLLM_DSV41_THIN_WOA", "0") == "1":
++            from vllm.v1.attention.ops.dsv41_thin_woa import thin_woa
++
++            o = attn_out.view(num_tokens, groups, -1)
++            z = thin_woa(o, weight.view(groups, self.o_lora_rank, -1))
++            return self._wo_b_proj(z.reshape(num_tokens, -1), out=out)
+         o = attn_out.view(num_tokens, groups, -1).transpose(0, 1)
+         z = torch.bmm(o, weight.view(groups, self.o_lora_rank, -1).transpose(1, 2))
+-        return self._wo_b_proj(z.transpose(0, 1).reshape(num_tokens, -1))
++        return self._wo_b_proj(z.transpose(0, 1).reshape(num_tokens, -1), out=out)
+ 
+     def forward_mqa(
+         self,
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/columns.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/columns.py
+index e53fc39..35888b7 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/columns.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/columns.py
+@@ -27,7 +27,8 @@ the TP group's all-gather for shapes it does not take (more than
+ Every rank makes the same calls, so all take the same path.
+ """
+ 
+-from typing import TYPE_CHECKING, cast
++import os
++from weakref import WeakKeyDictionary
+ 
+ import torch
+ 
+@@ -37,48 +38,98 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+ from vllm.platforms import current_platform
+ 
+ from .all_gather import AmpereAllGather
+-from .all_reduce import FRAGMENT_BYTES, MAX_ROWS
++from .all_reduce import (
++    FRAGMENT_BYTES,
++    MAX_ROWS,
++    ampere_peer_topology,
++    supports_ampere_all_gather,
++    default_ampere_ag_capacity,
++)
+ 
+-if TYPE_CHECKING:
+-    from vllm.distributed.device_communicators.cuda_communicator import (
+-        CudaCommunicator,
+-    )
++# Key by the coordinator, not the ProcessGroup held by the mailbox itself.
++# A new TP coordinator always starts empty, even on the same CUDA device.
++_gathers = WeakKeyDictionary()
+ 
+-# The side-by-side all-gathers by the bytes of a rank's row.
+-_gathers: dict[int, AmpereAllGather] = {}
++
++def _mailboxes(group):
++    return _gathers.setdefault(group, {}).setdefault(group.device, {})
++
++
++def _agree_gather_plan(group, plan):
++    """Vote before any rank enters a collective mailbox constructor."""
++    plans = [None] * group.world_size
++    torch.distributed.all_gather_object(plans, plan, group=group.cpu_group)
++    if any(other != plan for other in plans):
++        raise RuntimeError(f"Inconsistent TP gather plans {plans}")
+ 
+ 
+ def supports_column_gathers(vllm_config: VllmConfig) -> bool:
+     """Whether the model gathers its logits and Engram columns with the
+-    Lamport kernel: on SM80 and SM90 at TP 2, 4 or 8 where vLLM's custom
+-    all-reduce runs, so the GPUs are fully connected with peer access.
+-    Collective decisions follow from it, so it holds on every rank or none."""
+-    if vllm_config.parallel_config.tensor_parallel_size not in (2, 4, 8) or not (
++    Lamport kernel: on SM80 and SM90 at TP4 over full NVLink or
++    opted-in PCIe P2P (`VLLM_DSV41_AMPERE_PCIE_COLLECTIVES=1`)."""
++    if vllm_config.parallel_config.tensor_parallel_size != 4 or not (
+         current_platform.is_device_capability(80)
+         or current_platform.is_device_capability(90)
+     ):
+         return False
+-    comm = cast("CudaCommunicator", get_tp_group().device_communicator).ca_comm
+-    return comm is not None and not comm.disabled and comm.fully_connected
++    topo = ampere_peer_topology()
++    return supports_ampere_all_gather(topo)
+ 
+ 
+ def column_gathers_ready() -> bool:
+     """Whether `init_column_gathers` has built any gather: the target model
+     builds them before its DSpark draft model, whose head then shares the
+     logits gather (a row size without a gather keeps the TP group's)."""
+-    return bool(_gathers)
++    return bool(_mailboxes(get_tp_group()))
++
++
++def _column_gather_max_row_bytes() -> int | None:
++    """Optional row byte limit on eligible topologies. Zero means uncapped."""
++    raw = os.environ.get("VLLM_DSV41_AMPERE_COLUMN_GATHER_MAX_ROW_BYTES", "").strip()
++    limit = int(raw or 0)
++    return limit if limit > 0 else None
+ 
+ 
+ def init_column_gathers(row_bytes: list[int]) -> None:
+     """Build the side-by-side all-gathers for rows of these sizes, up to
+-    `MAX_ROWS` rows a call; sizes that are not whole 16-byte fragments
++    topology-appropriate rows a call; sizes that are not whole 16-byte fragments
+     keep the TP group's all-gather. Collective over the TP group: every rank
+     calls it with the same sizes."""
+     group = get_tp_group()
+-    for size in row_bytes:
+-        if size % FRAGMENT_BYTES == 0 and size not in _gathers:
+-            _gathers[size] = AmpereAllGather(
+-                group.device_group, size, MAX_ROWS, group.device, side_by_side=True
++    boxes = _mailboxes(group)
++    topo = ampere_peer_topology()
++    if not supports_ampere_all_gather(topo):
++        boxes.clear()
++        return
++    assert topo is not None
++    # Preserve previously requested sizes (target and draft share columns),
++    # but re-evaluate their limits and capacities on every initialization.
++    sizes = tuple(dict.fromkeys([*boxes, *row_bytes]))
++    try:
++        limit = _column_gather_max_row_bytes()
++        plan = tuple(
++            (size, default_ampere_ag_capacity(topo, size, MAX_ROWS))
++            for size in sizes
++            if size % FRAGMENT_BYTES == 0 and (limit is None or size <= limit)
++        )
++    except Exception:
++        # A malformed rank-local override must still join its peers' vote.
++        boxes.clear()
++        _agree_gather_plan(group, ("columns", "invalid settings"))
++        raise
++    previous = tuple((size, cap) for size, (cap, _) in boxes.items())
++    try:
++        _agree_gather_plan(group, ("columns", tuple(row_bytes), limit, plan, previous))
++    except RuntimeError:
++        boxes.clear()
++        raise
++    for size in list(boxes):
++        if (size, boxes[size][0]) not in plan:
++            del boxes[size]
++    for size, cap in plan:
++        if size not in boxes:
++            boxes[size] = cap, AmpereAllGather(
++                group.device_group, size, cap, group.device, side_by_side=True
+             )
+ 
+ 
+@@ -90,8 +141,11 @@ def all_gather_columns(x: torch.Tensor) -> torch.Tensor:
+         x: This rank's columns of every row.
+ 
+     """
+-    gather = _gathers.get(x.shape[-1] * x.element_size()) if x.dim() == 2 else None
+-    if gather is not None:
++    box = None
++    if x.dim() == 2:
++        box = _mailboxes(get_tp_group()).get(x.shape[-1] * x.element_size())
++    if box is not None:
++        _, gather = box
+         out = gather.gather_columns(x)
+         if out is not None:
+             return out
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/indexer.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/indexer.py
+index 42d4642..027d600 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/indexer.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/indexer.py
+@@ -34,8 +34,10 @@ the threshold go to the lowest positions) and list them in ascending order.
+ An explicit backend keeps vLLM's shared candidate and top-k kernels.
+ """
+ 
++import os
+ from collections.abc import Callable
+-from typing import TYPE_CHECKING, Any, ClassVar, cast
++from typing import Any, ClassVar, cast
++from weakref import WeakKeyDictionary
+ 
+ import torch
+ import torch.nn as nn
+@@ -87,35 +89,60 @@ from .quantize import indexer_q_rope_quant, store_index_keys
+ from .row_shard import PrefillRowShard, reserve_exchange_memory
+ from .topk import decode_topk, workspace_bytes
+ 
+-if TYPE_CHECKING:
+-    from .all_gather import AmpereAllGather
+-
+ # MXFP4 keys: 64 packed value bytes and 4 UE8M0 scale bytes per 128 dims.
+ _VALUE_BYTES, _SCALE_BYTES = 64, 4
+ # Fewest requests of a decode step whose rows are split over the TP ranks:
+ # from two on, the scoring a rank saves outweighs the top-k exchange.
+ ROW_SHARD_MIN_REQUESTS = 2
+-# The Lamport all-gather of the decode shares, built once by
+-# init_ampere_all_gather.
+-_ampere_all_gather: "AmpereAllGather | None" = None
++# Mailboxes die with their TP coordinator. A ProcessGroup may itself be
++# retained by the gather, so use its independent owning coordinator as key.
++_ampere_all_gathers = WeakKeyDictionary()
++
++
++def _decode_gather(group):
++    return _ampere_all_gathers.get(group, {}).get(group.device)
+ 
+ 
+ def init_ampere_all_gather(vllm_config: VllmConfig) -> None:
+     """Build the Lamport all-gather of the row-sharded decode top-k.
+     Collective over the TP group; the model calls it where it builds the SM80
+-    boundaries' all-reduce, whose conditions (TP 2, 4 or 8 with full peer
++    boundaries' all-reduce, whose conditions (TP4 with full peer
+     access) it needs."""
+-    global _ampere_all_gather
+     from .all_gather import AmpereAllGather
+-    from .all_reduce import MAX_ROWS
++    from .all_reduce import (
++        MAX_ROWS,
++        ampere_peer_topology,
++        supports_ampere_all_gather,
++        default_ampere_ag_capacity,
++    )
++    from .columns import _agree_gather_plan, _column_gather_max_row_bytes
+ 
+     group = get_tp_group()
+-    # int32 indices; a rank's share of at most MAX_ROWS rows.
+-    _ampere_all_gather = AmpereAllGather(
+-        group.device_group,
+-        vllm_config.model_config.hf_config.index_topk * 4,
+-        MAX_ROWS // group.world_size,
+-        group.device,
++    boxes = _ampere_all_gathers.setdefault(group, {})
++    boxes.pop(group.device, None)
++    topo = ampere_peer_topology()
++    if not supports_ampere_all_gather(topo):
++        return
++    assert topo is not None
++    row_bytes = vllm_config.model_config.hf_config.index_topk * 4
++    try:
++        limit = _column_gather_max_row_bytes()
++        max_cg_rows = max(
++            MAX_ROWS,
++            int(vllm_config.compilation_config.max_cudagraph_capture_size or MAX_ROWS),
++        )
++        share_cap = default_ampere_ag_capacity(
++            topo, row_bytes, max_cg_rows // group.world_size
++        )
++    except Exception:
++        # A malformed rank-local override must still join its peers' vote.
++        _agree_gather_plan(group, ("indexer", "invalid settings"))
++        raise
++    _agree_gather_plan(group, ("indexer", row_bytes, limit, share_cap))
++    if limit is not None and row_bytes > limit:
++        return
++    boxes[group.device] = AmpereAllGather(
++        group.device_group, row_bytes, share_cap, group.device
+     )
+ 
+ 
+@@ -131,17 +158,13 @@ def _reserve_profile_memory(
+     max_model_len: int,
+     total_seq_lens: int,
+     topk_indices_buffer: torch.Tensor,
++    topk_backend: str,
+ ) -> None:
+     """Allocate, once, the op's peak transient memory for the memory profile:
+     the key-gather workspace, the larger of a prefill chunk's FP32 logits and
+     a decode step's (with its top-k workspace), and the TP row-shard
+     exchange."""
+     assert head_dim // 2 == _VALUE_BYTES
+-    current_workspace_manager().get_simultaneous(
+-        ((total_seq_lens, _VALUE_BYTES), torch.uint8),
+-        ((total_seq_lens, _SCALE_BYTES), torch.uint8),
+-        ((RADIX_TOPK_WORKSPACE_SIZE,), torch.uint8),
+-    )
+     cfg = get_current_vllm_config_or_none()
+     max_decode_tokens = 0
+     if cfg is not None:
+@@ -149,16 +172,28 @@ def _reserve_profile_memory(
+             cfg.scheduler_config.max_num_seqs,
+             cfg.scheduler_config.max_num_batched_tokens,
+         ) * (1 + cfg.num_speculative_tokens)
+-    decode_row_bytes = round_up(
+-        max_model_len, 256
+-    ) * torch.float32.itemsize + workspace_bytes(
+-        max_model_len, topk_indices_buffer.shape[1]
++    logits_row_bytes = max(1, round_up(max_model_len, 256) * torch.float32.itemsize)
++    topk_ws_row_bytes = workspace_bytes(max_model_len, topk_indices_buffer.shape[1])
++    logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
++    if os.environ.get("VLLM_DSV41_DECODE_LOGITS_CHUNK", "1") != "1":
++        logits_bytes = max(logits_bytes, max_decode_tokens * logits_row_bytes)
++    ws_keys = max(
++        total_seq_lens, max_model_len // 4, 262144 if max_model_len > 131072 else 0
+     )
+-    logits_bytes = max(
+-        envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024,
+-        max_decode_tokens * decode_row_bytes,
++    current_workspace_manager().get_simultaneous(
++        ((ws_keys, _VALUE_BYTES), torch.uint8),
++        ((ws_keys, _SCALE_BYTES), torch.uint8),
++        ((max(logits_bytes, RADIX_TOPK_WORKSPACE_SIZE) // 4,), torch.float32),
++    )
++    max_chunk_rows = (
++        max(1, logits_bytes // logits_row_bytes)
++        if os.environ.get("VLLM_DSV41_DECODE_LOGITS_CHUNK", "1") == "1"
++        else max(1, max_decode_tokens)
+     )
+-    _ = torch.empty(logits_bytes, dtype=torch.uint8, device=device)
++    # Explicit backends hold private logits concurrently with the profiled
++    # lane. Account for at least one row even when it exceeds the byte cap.
++    private_row_bytes = topk_ws_row_bytes if topk_backend == "auto" else logits_row_bytes
++    _ = torch.empty(max_chunk_rows * private_row_bytes, dtype=torch.uint8, device=device)
+     reserve_exchange_memory(topk_indices_buffer, device)
+ 
+ 
+@@ -209,12 +244,30 @@ def _prefill_topk(
+     prefill = metadata.prefill
+     assert prefill is not None
+     num_decode_tokens = metadata.num_decode_tokens
+-    # Sized for this step's largest chunk, at the workspace head.
++    if not prefill.chunks:
++        # No complete compressed keys. The caller has already filled -1.
++        return
++    # Pre-size to max_seq_len (up to 262,144 compressed keys = 17 MiB) once a
++    # prefill exceeds 32K keys so 1M prefill never grows the workspace 266x.
+     max_keys = max(c.max_local_total_seq_lens for c in prefill.chunks)
+-    k_values_all, k_scales_all = current_workspace_manager().get_simultaneous(
+-        ((max_keys, _VALUE_BYTES), torch.uint8),
+-        ((max_keys, _SCALE_BYTES), torch.uint8),
++    ws_keys = max(max_keys, metadata.max_seq_len, 262144) if max_keys > 32768 else max_keys
++    wm = current_workspace_manager()
++    logits_elems = (envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024) // 4
++    specs_with_logits = (
++        ((ws_keys, _VALUE_BYTES), torch.uint8),
++        ((ws_keys, _SCALE_BYTES), torch.uint8),
++        ((logits_elems,), torch.float32),
+     )
++    if not wm.is_locked() or wm.fits(*specs_with_logits):
++        k_values_all, k_scales_all, logits_ws = wm.get_simultaneous(*specs_with_logits)
++    else:
++        # A locked profile may fit the live keys but not speculative growth.
++        key_specs = (
++            ((max_keys, _VALUE_BYTES), torch.uint8),
++            ((max_keys, _SCALE_BYTES), torch.uint8),
++        )
++        k_values_all, k_scales_all = wm.get_simultaneous(*key_specs)
++        logits_ws = None
+     # The rows are split over the TP ranks, candidate rows included: the
+     # candidate consumers read their source's index K cache, so they narrow
+     # by the source's metadata, a rank's consumers read only the candidate
+@@ -254,6 +307,7 @@ def _prefill_topk(
+                 row_ks[rows],
+                 row_ke[rows],
+                 chunk.max_seqlen_k,
++                out_workspace=logits_ws,
+             )
+             row_ends = row_ke[rows] - row_ks[rows]
+             _select(
+@@ -313,7 +367,12 @@ def _decode_topk(
+     shard = None
+     if topk_backend == "auto" and metadata.num_prefills == 0:
+         shard = _decode_row_shard(
+-            rows, metadata.num_decodes, tp_group.world_size, tp_group.rank_in_group
++            rows,
++            metadata.num_decodes,
++            tp_group.world_size,
++            tp_group.rank_in_group,
++            decode_is_uniform=decode.decode_is_uniform,
++            max_buffer_rows=topk_indices_buffer.shape[0],
+         )
+     if shard is None:
+         _decode_rows_topk(
+@@ -386,7 +445,7 @@ def _gather_topk_shares(
+     shares = topk_indices_buffer[: tp_group.world_size * share_rows, :topk_tokens]
+     first = tp_group.rank_in_group * share_rows
+     local = shares[first : first + share_rows]
+-    gather = _ampere_all_gather
++    gather = _decode_gather(tp_group)
+     if gather is not None and gather.supports(local, shares):
+         if filled < share_rows:
+             local[filled:] = -1
+@@ -407,25 +466,40 @@ def _gather_topk_shares(
+     # bits unchanged.
+     gathered = sp_all_gather(local.view(torch.float32)).view(torch.int32)
+     topk_indices_buffer[:rows, :topk_tokens] = gathered[:rows]
++    shares[rows:] = -1
+ 
+ 
+ def _decode_row_shard(
+-    rows: int, num_requests: int, world_size: int, rank: int
++    rows: int,
++    num_requests: int,
++    world_size: int,
++    rank: int,
++    decode_is_uniform: bool = True,
++    max_buffer_rows: int = 0,
+ ) -> tuple[int, int, int] | None:
+     """Rows `[start, end)` that `rank` scores in a pure-decode step and
+     the rows of a full share, or None when the step stays replicated.
+ 
+     Each rank takes `ceil(num_requests / world_size)` whole requests in
+-    order, so the last ranks may take fewer or none. The split reads only
+-    host state that every rank shares.
++    order on uniform steps, or `ceil(rows / world_size)` token rows on
++    varlen mixed-spec-k steps (`not decode_is_uniform`, where per-row
++    metadata is already expanded and `group == 1`).
+     """
+-    if world_size < 2 or num_requests < ROW_SHARD_MIN_REQUESTS or rows % num_requests:
++    if world_size < 2 or num_requests < ROW_SHARD_MIN_REQUESTS:
+         return None
+-    per_request = rows // num_requests
+-    share = -(-num_requests // world_size)
+-    first = min(rank * share, num_requests)
+-    last = min(first + share, num_requests)
+-    return first * per_request, last * per_request, share * per_request
++    if rows % num_requests == 0:
++        per_request = rows // num_requests
++        share = -(-num_requests // world_size)
++        first = min(rank * share, num_requests)
++        last = min(first + share, num_requests)
++        return first * per_request, last * per_request, share * per_request
++    if not decode_is_uniform and rows >= world_size:
++        share_rows = -(-rows // world_size)
++        if world_size * share_rows <= max_buffer_rows:
++            first = min(rank * share_rows, rows)
++            last = min(first + share_rows, rows)
++            return first, last, share_rows
++    return None
+ 
+ 
+ def _decode_rows_topk(
+@@ -453,7 +527,16 @@ def _decode_rows_topk(
+     row_lens = lens.reshape(-1)
+     block_table = decode.block_table[start:end]
+     candidates = candidate_blocks[start:end] if candidate_blocks is not None else None
++    wm = current_workspace_manager()
++    logits_elems = (envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024) // 4
++    # Explicit selectors can acquire radix scratch at byte zero of this
++    # same lane while logits are live. Only decode_topk owns separate scratch.
+     own = topk_backend == "auto"
++    logits_ws = (
++        wm.get_simultaneous(((logits_elems,), torch.float32))[0]
++        if own and wm.fits(((logits_elems,), torch.float32))
++        else None
++    )
+     if own and candidates is not None and not candidate_write:
+         # A candidate consumer: the source listed each row's blocks in
+         # ascending order (decode_topk), so it scores and selects only those.
+@@ -467,6 +550,7 @@ def _decode_rows_topk(
+             1,
+             candidates,
+             candidate_block_size,
++            out_workspace=logits_ws,
+         )
+         decode_topk(
+             logits,
+@@ -488,33 +572,49 @@ def _decode_rows_topk(
+         and group * q_values.shape[1] <= logits_kernels.THREADS
+     ):
+         group = 1
+-    logits = logits_kernels.paged_mqa_logits(
+-        q_values,
+-        q_scales,
+-        kv_cache,
+-        weights.contiguous(),
+-        row_lens,
+-        block_table,
+-        1,
+-        max_model_len,
+-        group=group,
+-    )
+-    if not own:
+-        _select(
+-            logits,
+-            row_lens,
+-            candidates,
+-            candidate_block_size,
+-            candidate_write,
+-            topk_backend,
+-        )
+-        get_indexer_topk(topk_backend)(
+-            logits, lens, 1, topk_out, topk_tokens, max_seq_len
++    max_chunk_rows = rows
++    if os.environ.get("VLLM_DSV41_DECODE_LOGITS_CHUNK", "1") == "1" and rows > 1:
++        cap_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
++        row_bytes = max(1, round_up(max_model_len, 256) * torch.float32.itemsize)
++        max_chunk_rows = max(1, cap_bytes // row_bytes)
++        if group > 1:
++            if max_chunk_rows >= group:
++                max_chunk_rows = (max_chunk_rows // group) * group
++            else:
++                group = 1
++    for r0 in range(0, rows, max_chunk_rows):
++        r1 = min(r0 + max_chunk_rows, rows)
++        sub_cands = candidates[r0:r1] if candidates is not None else None
++        logits = logits_kernels.paged_mqa_logits(
++            q_values[r0:r1],
++            q_scales[r0:r1],
++            kv_cache,
++            weights[r0:r1].contiguous(),
++            row_lens[r0:r1],
++            block_table[r0:r1],
++            1,
++            max_model_len,
++            group=group,
++            out_workspace=logits_ws,
+         )
+-        return
+-    if candidates is not None and candidate_write:
+-        decode_topk(logits, row_lens, candidates, candidate_block_size)
+-    decode_topk(logits, row_lens, topk_out)
++        if not own:
++            _select(
++                logits,
++                row_lens[r0:r1],
++                sub_cands,
++                candidate_block_size,
++                candidate_write,
++                topk_backend,
++            )
++            get_indexer_topk(topk_backend)(
++                logits, lens[r0:r1], 1, topk_out[r0:r1], topk_tokens, max_seq_len
++            )
++            del logits
++            continue
++        if sub_cands is not None and candidate_write:
++            decode_topk(logits, row_lens[r0:r1], sub_cands, candidate_block_size)
++        decode_topk(logits, row_lens[r0:r1], topk_out[r0:r1])
++        del logits
+ 
+ 
+ @eager_break_during_capture
+@@ -548,6 +648,7 @@ def dsv41_ampere_sparse_attn_indexer(
+             max_model_len,
+             total_seq_lens,
+             topk_indices_buffer,
++            topk_backend,
+         )
+         return topk_indices_buffer
+     metadata = attn_metadata[_resolve_layer_name(k_cache_prefix)]
+@@ -719,10 +820,17 @@ class AmpereIndexer(DeepseekV4Indexer):
+         indexer_weights: torch.Tensor,
+         positions: torch.Tensor,
+         rotary_emb: nn.Module,
++        *,
++        precomputed_index_q: torch.Tensor | None = None,
+     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+         """MXFP4 indexer queries: values `[T, H, 64]`, scales as one int32
+         per (token, head), and the FP32 head weights."""
+-        q = self._wq_b_proj(qr, qr_scale).view(-1, self.n_head, self.head_dim)
++        q_raw = (
++            precomputed_index_q
++            if precomputed_index_q is not None
++            else self._wq_b_proj(qr, qr_scale)
++        )
++        q = q_raw.view(-1, self.n_head, self.head_dim)
+         values, scales, weights = indexer_q_rope_quant(
+             positions,
+             q,
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/indexer_metadata.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/indexer_metadata.py
+index 9df8855..b3d9ab9 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/indexer_metadata.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/indexer_metadata.py
+@@ -21,9 +21,14 @@ K cache is always MXFP4 (`indexer_uses_fp4`).
+ import torch
+ 
+ import vllm.envs as envs
++from vllm.config import VllmConfig
+ from vllm.logger import init_logger
+ from vllm.triton_utils import triton
+-from vllm.v1.attention.backend import CommonAttentionMetadata
++from vllm.v1.attention.backend import (
++    AttentionCGSupport,
++    CommonAttentionMetadata,
++)
++from vllm.v1.kv_cache_interface import KVCacheSpec
+ from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
+ from vllm.v1.attention.backends.mla.indexer import (
+     DeepSeekV32IndexerDecodeMetadata,
+@@ -56,6 +61,14 @@ class AmpereIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
+     """The stock indexer metadata on the MXFP4 cache, with one decode row per
+     token and no DeepGEMM schedule."""
+ 
++    @classmethod
++    def get_cudagraph_support(
++        cls,
++        vllm_config: VllmConfig,
++        kv_cache_spec: KVCacheSpec,
++    ) -> AttentionCGSupport:
++        return AttentionCGSupport.ALWAYS
++
+     def __init__(self, *args, **kwargs) -> None:
+         super().__init__(*args, **kwargs)
+         if self.dcp_world_size > 1 or self.use_pcp:
+@@ -211,9 +224,11 @@ class AmpereIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
+         decode_lens_cpu = torch.diff(m.query_start_loc_cpu[: num_decodes + 1])
+         max_decode_len = int(decode_lens_cpu.max().item())
+         uniform = max_decode_len == int(decode_lens_cpu.min().item())
+-        if self.use_adaptive_verification:
+-            # Graphs are captured for up to next_n tokens per request.
+-            max_decode_len, uniform = 1 + self.num_speculative_tokens, False
++        if self.use_adaptive_verification or m.max_query_len > max_decode_len:
++            # Varlen graphs are captured for up to m.max_query_len (next_n)
++            # tokens per request while dummy decode_lens_cpu may be narrower.
++            max_decode_len = max(m.max_query_len, 1 + self.num_speculative_tokens)
++            uniform = False
+         return DeepSeekV32IndexerDecodeMetadata(
+             block_table=self.expanded_block_table_buffer[:num_decode_tokens],
+             seq_lens=seq_lens.unsqueeze(-1),
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/mhc.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/mhc.py
+index fae1b04..b8d1706 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/mhc.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/mhc.py
+@@ -105,7 +105,7 @@ COEF_THREADS = 256
+ COEF_WARPS = COEF_THREADS // 32
+ MIXES_PER_WARP = MIXES // COEF_WARPS
+ # The most rows these kernels take; larger batches keep the stock kernels.
+-MAX_ROWS = 256
++MAX_ROWS = 576
+ MAX_ROW_GROUPS = MAX_ROWS // ROW_GROUP
+ # CoefficientsMma: hidden columns per CTA; the projection width each of its
+ # eight warps multiplies (a stream's half of the slice) in m16n8k16 tiles,
+@@ -1214,7 +1214,15 @@ class CoefficientsMma(Coefficients):
+             post_mult,
+             iterations,
+             Storage,
+-        ).launch(grid=(self.ctas, 1, 1), block=[COEF_THREADS, 1, 1], stream=stream)
++        ).launch(
++            grid=(
++                self.ctas,
++                cutlass.min(cutlass.max((rows + ROW_GROUP - 1) // ROW_GROUP, 1), 6),
++                1,
++            ),
++            block=[COEF_THREADS, 1, 1],
++            stream=stream,
++        )
+ 
+     @cute.kernel
+     def kernel(
+@@ -1240,7 +1248,8 @@ class CoefficientsMma(Coefficients):
+         Storage: cutlass.Constexpr,
+     ):
+         tid, _, _ = cute.arch.thread_idx()
+-        cta, _, _ = cute.arch.block_idx()
++        cta, gy_id, _ = cute.arch.block_idx()
++        _, gy_dim, _ = cute.arch.grid_dim()
+         warp = tid // 32
+         lane = tid % 32
+         # The fragment coordinates: rows g and g + 8, word t of a k-tile.
+@@ -1285,10 +1294,10 @@ class CoefficientsMma(Coefficients):
+             g * MMA_ROW_WORDS + stream * (MMA_SLICE // 2) + half * (MMA_WARP_K // 2) + t
+         )
+ 
+-        for i in cutlass.range(groups, unroll=1):
+-            # The CTAs start at different groups, so that the last arrivals
+-            # at the groups, which finish them, fall on different CTAs.
+-            group = (cta + i) % groups
++        my_groups = (groups - gy_id + gy_dim - 1) // gy_dim
++        for i in cutlass.range(my_groups, unroll=1):
++            step_idx = (cta + i) % my_groups
++            group = gy_id + step_idx * gy_dim
+             first = group * ROW_GROUP
+             # Stage the group: 16 threads per row, each four columns of
+             # every stream in five quads. A row past the batch stages the
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/mqa_logits.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/mqa_logits.py
+index c38c2ff..66bb2a9 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/mqa_logits.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/mqa_logits.py
+@@ -517,6 +517,7 @@ def mqa_logits(
+     row_starts: torch.Tensor,
+     row_ends: torch.Tensor,
+     max_len: int,
++    out_workspace: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+     """Ragged logits `[rows, max_len]` (FP32): row `m` scores keys
+     `[row_starts[m], row_ends[m])` of `k_values [N, 64]` /
+@@ -524,9 +525,22 @@ def mqa_logits(
+     rows, heads = _check_query(q_values, q_scales, weights)
+     assert k_values.is_contiguous() and k_scales.is_contiguous()
+     assert row_starts.dtype == torch.int32 and row_ends.dtype == torch.int32
+-    out = torch.empty(
+-        (rows, max(max_len, 1)), dtype=torch.float32, device=q_values.device
+-    )
++    width = max(max_len, 1)
++    padded_width = (width + 3) // 4 * 4
++    if (
++        out_workspace is not None
++        and out_workspace.dtype == torch.float32
++        and out_workspace.device == q_values.device
++        and out_workspace.is_contiguous()
++        and out_workspace.numel() >= rows * padded_width
++    ):
++        out = out_workspace.view(-1)[: rows * padded_width].view(rows, padded_width)[
++            :, :width
++        ]
++    else:
++        out = torch.empty(
++            (rows, padded_width), dtype=torch.float32, device=q_values.device
++        )[:, :width]
+     splits = (max_len + KEYS * TILES_PER_CTA - 1) // (KEYS * TILES_PER_CTA)
+     if rows == 0 or splits == 0:
+         return out
+@@ -567,6 +581,7 @@ def paged_mqa_logits(
+     max_len: int,
+     splits: int | None = None,
+     group: int = 1,
++    out_workspace: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+     """Paged logits `[rows, max_len]` (FP32, rows 16-byte aligned): row
+     `m` scores the first `lens[m]` keys of request `m // next_n` in the
+@@ -578,9 +593,21 @@ def paged_mqa_logits(
+     assert lens.dtype == torch.int32 and lens.numel() == rows
+     assert block_table.dtype == torch.int32 and block_table.stride(1) == 1
+     assert k_cache.dtype == torch.uint8 and k_cache.shape[1] * 68 <= k_cache.stride(0)
+-    out = torch.empty(
+-        (rows, (max_len + 3) // 4 * 4), dtype=torch.float32, device=q_values.device
+-    )[:, :max_len]
++    padded_width = (max_len + 3) // 4 * 4
++    if (
++        out_workspace is not None
++        and out_workspace.dtype == torch.float32
++        and out_workspace.device == q_values.device
++        and out_workspace.is_contiguous()
++        and out_workspace.numel() >= rows * padded_width
++    ):
++        out = out_workspace.view(-1)[: rows * padded_width].view(rows, padded_width)[
++            :, :max_len
++        ]
++    else:
++        out = torch.empty(
++            (rows, padded_width), dtype=torch.float32, device=q_values.device
++        )[:, :max_len]
+     if rows == 0 or max_len == 0:
+         return out
+     assert rows % group == 0 and group * heads <= THREADS
+@@ -626,6 +653,7 @@ def candidate_mqa_logits(
+     candidates: torch.Tensor,
+     candidate_block_size: int,
+     splits: int | None = None,
++    out_workspace: torch.Tensor | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     """Compact paged logits of the candidate keys only, and the rows' compact
+     lengths (int32 `[rows]`). `candidates` (int32 `[rows, count]`) lists
+@@ -662,10 +690,24 @@ def candidate_mqa_logits(
+     assert candidates.dtype == torch.int32 and candidates.stride(1) == 1
+     assert candidates.shape[0] >= rows and KEYS % candidate_block_size == 0
+     width = candidates.shape[1] * candidate_block_size
+-    out = torch.empty(
+-        (rows, (width + 3) // 4 * 4), dtype=torch.float32, device=q_values.device
+-    )[:, :width]
+-    compact_lens = torch.empty(rows, dtype=torch.int32, device=q_values.device)
++    padded_width = (width + 3) // 4 * 4
++    if (
++        out_workspace is not None
++        and out_workspace.dtype == torch.float32
++        and out_workspace.device == q_values.device
++        and out_workspace.is_contiguous()
++        and out_workspace.numel() >= rows * padded_width + rows
++    ):
++        flat = out_workspace.view(-1)
++        out = flat[: rows * padded_width].view(rows, padded_width)[:, :width]
++        compact_lens = flat[rows * padded_width : rows * padded_width + rows].view(
++            torch.int32
++        )
++    else:
++        out = torch.empty(
++            (rows, padded_width), dtype=torch.float32, device=q_values.device
++        )[:, :width]
++        compact_lens = torch.empty(rows, dtype=torch.int32, device=q_values.device)
+     if rows == 0:
+         return out, compact_lens
+     if splits is None:
+diff --git a/vllm/v1/attention/backends/mla/flashmla_sparse.py b/vllm/v1/attention/backends/mla/flashmla_sparse.py
+index 0d823cf..7bc8f5c 100644
+--- a/vllm/v1/attention/backends/mla/flashmla_sparse.py
++++ b/vllm/v1/attention/backends/mla/flashmla_sparse.py
+@@ -379,13 +379,12 @@ class FlashMLASparseMetadata(SparseMLACommonMetadata):
+ 
+ 
+ def get_prefill_workspace_size(vllm_config: VllmConfig) -> int:
+-    # Memory usage: factor * max_model_len * 576 * 2 bytes
+-    #   Example: DeepSeek-V3.2 with max_model_len=163840 and the default factor ->
+-    #            5 * 163840 * 576 * 2 = ~900 MB
+-    # This fits nicely below the typical MoE workspace size of >2GB so this is "free"
++    # The splitter partitions requests, never a single request's KV history.
++    # Bound the batching allowance while retaining one full context.
++    length = vllm_config.model_config.max_model_len
+     factor = vllm_config.attention_config.sparse_mla_prefill_workspace_factor
+     assert factor is not None
+-    return vllm_config.model_config.max_model_len * factor
++    return max(length, min(length, 131072) * factor)
+ 
+ 
+ class FlashMLASparseMetadataBuilder(
+diff --git a/vllm/v1/attention/backends/mla/indexer.py b/vllm/v1/attention/backends/mla/indexer.py
+index e8ee3dd..894e927 100644
+--- a/vllm/v1/attention/backends/mla/indexer.py
++++ b/vllm/v1/attention/backends/mla/indexer.py
+@@ -417,7 +417,7 @@ class DeepseekV32IndexerPrefillChunkMetadata:
+     cu_seqlen_ks: torch.Tensor
+     cu_seqlen_ke: torch.Tensor
+     cu_seq_lens: torch.Tensor
+-    token_to_seq: torch.Tensor
++    token_to_seq: torch.Tensor | None
+     total_seq_lens: int
+     # Host upper bound on cu_seqlen_ke - cu_seqlen_ks, sizing the compressed
+     # DeepGEMM prefill logits.
+@@ -529,11 +529,12 @@ class BuildPrefillChunkMetadataKernel(
+                 mask=mask,
+             )
+ 
+-        # Compute token_to_seq
+-        for i in range(0, compressed_seq_len, BLOCK_SIZE):
+-            offset = i + tl.arange(0, BLOCK_SIZE)
+-            mask = offset < compressed_seq_len
+-            tl.store(token_to_seq_ptr + seq_start + offset, batch_idx, mask=mask)
++        # Compute token_to_seq (only needed by ROCm KV gather, never on CUDA)
++        if token_to_seq_ptr is not None:
++            for i in range(0, compressed_seq_len, BLOCK_SIZE):
++                offset = i + tl.arange(0, BLOCK_SIZE)
++                mask = offset < compressed_seq_len
++                tl.store(token_to_seq_ptr + seq_start + offset, batch_idx, mask=mask)
+ 
+     def dispatch(
+         self,
+@@ -648,7 +649,7 @@ class BuildPrefillChunkMetadataKernel(
+                 "cu_compressed_seq_lens", torch.int32
+             ),
+             row_start_cu_compressed_seq_lens=int32_ptr,
+-            token_to_seq=int32_ptr,
++            token_to_seq=int32_ptr if current_platform.is_rocm() else None,
+             cu_compressed_seq_len_ks=int32_ptr,
+             cu_compressed_seq_len_ke=int32_ptr,
+             query_slice_start=compile_key.query_slice_start,
+@@ -668,7 +669,7 @@ class BuildPrefillChunkMetadataKernel(
+         uncompressed_seq_lens: torch.Tensor,
+         cu_compressed_seq_lens: torch.Tensor,
+         row_start_cu_compressed_seq_lens: torch.Tensor,
+-        token_to_seq: torch.Tensor,
++        token_to_seq: torch.Tensor | None,
+         cu_compressed_seq_len_ks: torch.Tensor,
+         cu_compressed_seq_len_ke: torch.Tensor,
+         query_slice_start: int,
+@@ -908,13 +909,10 @@ def get_max_prefill_buffer_size(vllm_config: VllmConfig):
+     factor = vllm_config.attention_config.sparse_mla_prefill_workspace_factor
+     assert factor is not None
+     # Each entry is 128 fp8 bytes and 4 scale bytes for a total of 132 bytes.
+-    # The flashmla_sparse backend uses a workspace size of factor * max_model_len.
+-    # The memory usage of the workspace there is 576 * 2 bytes; so we size this as
+-    # (576 * 2 // 132) * factor (40 at factor 5) to maximize this workspace
+-    # size while still fitting within the flashmla_sparse workspace.
+-    # For DeepSeek-V3.2, the max_model_len is 163840.
+-    #   40 * 163840 * 132 = 865075200 bytes = 825 MB
+-    return max_model_len * (576 * 2 // 132) * factor
++    # Use the capped FlashMLA batching allowance, scaled by the number of
++    # indexer records per BF16 MLA row. FlashMLA's single-request floor is
++    # separate because this gather counts compressed keys.
++    return min(max_model_len, 131072) * (576 * 2 // 132) * factor
+ 
+ 
+ def dense_logits_rows(max_seqlen_k: int, max_logits_bytes: int | None = None) -> int:
+@@ -1749,7 +1747,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
+             min_decode_len = int(decode_lens_cpu.min().item())
+             write_is_uniform = min_decode_len == max_decode_len
+             next_n = 1 + self.num_speculative_tokens
+-            if self.use_adaptive_verification:
++            if (
++                self.use_adaptive_verification
++                or common_attn_metadata.max_query_len > max_decode_len
++            ):
+                 # Varlen FULL graphs are captured by distributing the graph's
+                 # token bucket over as many one-token dummy requests as
+                 # possible. Runtime adaptive budgets can put up to next_n
+@@ -1757,7 +1758,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
+                 # branch must describe that upper bound rather than the dummy
+                 # partition. Device per-request lengths still select the live
+                 # rows at replay.
+-                max_decode_len = next_n
++                max_decode_len = max(common_attn_metadata.max_query_len, next_n)
+                 write_is_uniform = False
+             # The kernel sees max_decode_len Q rows, not the configured next_n,
+             # so legality is per-step: on SM90 a uniformly 3-deep batch has no
+@@ -1999,7 +2000,11 @@ def build_prefill_chunk_metadata(
+ 
+     num_reqs = end_idx - start_idx
+     device = block_table.device
+-    token_to_seq = torch.empty(total_seq_lens, dtype=torch.int32, device=device)
++    token_to_seq = (
++        torch.empty(total_seq_lens, dtype=torch.int32, device=device)
++        if current_platform.is_rocm()
++        else None
++    )
+ 
+     if pcp_plan is not None:
+         cu_seq_lens = pcp_plan.global_cu
+diff --git a/vllm/v1/attention/backends/mla/sparse_swa.py b/vllm/v1/attention/backends/mla/sparse_swa.py
+index c7c528f..770e84e 100644
+--- a/vllm/v1/attention/backends/mla/sparse_swa.py
++++ b/vllm/v1/attention/backends/mla/sparse_swa.py
+@@ -508,29 +508,26 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
+             self._layer_types.add(_layer_type_for(int(ratio)))
+ 
+         max_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
++        max_decode_tokens = max(
++            self.vllm_config.scheduler_config.max_num_seqs * self.decode_threshold,
++            self.vllm_config.compilation_config.max_cudagraph_capture_size or 0,
++            1,
++        )
++        self._max_decode_tokens = max_decode_tokens
+         self.token_to_req_indices = torch.zeros(
+             max_tokens,
+             dtype=torch.int32,
+             device=self.device,
+         )
+         self.decode_swa_indices = torch.zeros(
+-            max_tokens,
++            max_decode_tokens,
+             1,
+             self.window_size,
+             dtype=torch.int32,
+             device=self.device,
+         )
+         self.decode_swa_lens = torch.zeros(
+-            max_tokens,
+-            dtype=torch.int32,
+-            device=self.device,
+-        )
+-        # Allocated unconditionally — consumer picks paged-direct vs dequant
+-        # at call time.
+-        self.prefill_swa_indices = torch.zeros(
+-            max_tokens,
+-            1,
+-            self.prefill_index_width,
++            max_decode_tokens,
+             dtype=torch.int32,
+             device=self.device,
+         )
+@@ -638,9 +635,10 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
+         decode_swa_width = (
+             self.noncausal_index_width if non_causal else self.window_size
+         )
++        assert num_decode_tokens <= self.decode_swa_indices.shape[0]
+         decode_swa_indices = self.decode_swa_indices
++        self.decode_swa_lens[num_decode_tokens:] = 0
+         if num_decode_tokens > 0:
+-            self.decode_swa_lens[num_decode_tokens:] = 0
+             if non_causal:
+                 assert self.is_dspark, (
+                     "Non-causal DeepseekV4 SWA is only supported for the DSpark "
+@@ -648,13 +646,14 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
+                 )
+                 if self.decode_swa_indices_noncausal is None:
+                     self.decode_swa_indices_noncausal = torch.zeros(
+-                        self._max_tokens,
++                        self._max_decode_tokens,
+                         1,
+                         self.noncausal_index_width,
+                         dtype=torch.int32,
+                         device=self.device,
+                     )
+                 decode_swa_indices = self.decode_swa_indices_noncausal
++                assert num_decode_tokens <= decode_swa_indices.shape[0]
+                 # No replay_start: decode rows sit above the hit, so a
+                 # request's replayed window never reaches them.
+                 _COMPUTE_DSPARK_NONCAUSAL_SWA_INDICES_KERNEL(
+@@ -715,15 +714,24 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
+         # Prefill SWA indices live in paged coordinates. `token_offset` lets
+         # the kernel read is_valid_token / token_to_req_indices at absolute
+         # prefill positions while writing output starting at index 0.
++        prefill_swa_indices: torch.Tensor | None = None
++        prefill_swa_lens: torch.Tensor | None = None
+         if num_prefill_tokens > 0:
+             has_image = prefill_left_visible is not None
+-            prefill_swa_indices = self.prefill_swa_indices[:num_prefill_tokens]
++            prefill_width = (
++                self.prefill_index_width if has_image else self.window_size
++            )
++            prefill_swa_indices = torch.empty(
++                (num_prefill_tokens, 1, prefill_width),
++                dtype=torch.int32,
++                device=self.device,
++            )
+             prefill_swa_lens = self.prefill_swa_lens[:num_prefill_tokens]
+             _COMPUTE_SWA_INDICES_AND_LENS_KERNEL(
+                 prefill_swa_indices,
+                 prefill_swa_lens,
+                 self.window_size,
+-                self.prefill_index_width,
++                prefill_width,
+                 prefill_left_visible if has_image else prefill_swa_lens,
+                 prefill_right_visible if has_image else prefill_swa_lens,
+                 query_start_loc,
+@@ -766,16 +774,8 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
+             decode_swa_indices=decode_swa_indices[:num_decode_tokens],
+             decode_swa_lens=self.decode_swa_lens[:num_decode_tokens],
+             decode_swa_width=decode_swa_width,
+-            prefill_swa_indices=(
+-                self.prefill_swa_indices[:num_prefill_tokens]
+-                if num_prefill_tokens > 0
+-                else None
+-            ),
+-            prefill_swa_lens=(
+-                self.prefill_swa_lens[:num_prefill_tokens]
+-                if num_prefill_tokens > 0
+-                else None
+-            ),
++            prefill_swa_indices=prefill_swa_indices,
++            prefill_swa_lens=prefill_swa_lens,
+             prefill_left_visible=prefill_left_visible,
+             prefill_right_visible=prefill_right_visible,
+             replay_start=replay_start,

@@ -1,79 +1,80 @@
 #!/usr/bin/env python3
-"""Check that the published drop-in modules match a given vLLM tree.
-
-``vllm_sm80_deepinfer/`` is meant to be copied/bind-mounted over the vLLM
-package. Mismatch between the two is the usual cause of "patch applied but the
-model still imports the old module" reports (see issue #2), so this script
-compares every drop-in file byte-for-byte.
-
-Usage:
-    python scripts/check_dropin_sync.py --vllm-dir /path/to/vllm
-
-Exit codes:
-    0  all drop-in files identical
-    1  at least one file differs or is missing
-"""
+# SPDX-License-Identifier: Apache-2.0
+"""Verify vllm_sm80_deepinfer/ drop-in files are byte-identical to a patched vLLM tree."""
 
 from __future__ import annotations
 
 import argparse
-import filecmp
-import sys
+import os
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DROPIN_ROOT = REPO_ROOT / "vllm_sm80_deepinfer"
 
 
+def _resolve_target(raw: str | None) -> tuple[Path, bool]:
+    if raw:
+        cand = Path(raw).resolve()
+    elif os.environ.get("DEEPINFER_VLLM_DIR"):
+        cand = Path(os.environ["DEEPINFER_VLLM_DIR"]).resolve()
+    else:
+        cand = (REPO_ROOT / "vllm").resolve()
+    # Allow pointing either at vLLM repo root (containing vllm/) or directly at package dir site-packages/vllm.
+    if (cand / "vllm" / "__init__.py").is_file():
+        return cand, False
+    if (cand / "__init__.py").is_file() and cand.name == "vllm":
+        return cand, True
+    if (cand / "vllm").is_dir():
+        return cand, False
+    return cand, False
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--vllm-dir", required=True, help="vLLM checkout to compare against"
-    )
-    parser.add_argument(
-        "--quiet", action="store_true", help="only report differing / missing files"
-    )
-    args = parser.parse_args()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--vllm-dir", default=None, help="Path to patched vLLM repo or installed vllm package dir")
+    ap.add_argument("--quiet", action="store_true")
+    args = ap.parse_args()
 
-    vllm_dir = Path(args.vllm_dir).resolve()
-    target_root = vllm_dir / "vllm"
-    if not target_root.is_dir():
-        print(f"error: {target_root} is not a directory", file=sys.stderr)
-        return 1
+    target, pkg_direct = _resolve_target(args.vllm_dir)
     if not DROPIN_ROOT.is_dir():
-        print(f"error: {DROPIN_ROOT} is missing", file=sys.stderr)
-        return 1
+        print(f"error: drop-in dir not found: {DROPIN_ROOT}")
+        return 2
+    if not target.is_dir():
+        print(f"error: target vllm dir not found: {target}")
+        return 2
 
-    same: list[str] = []
-    diff: list[str] = []
+    files = [
+        p for p in sorted(DROPIN_ROOT.rglob("*"))
+        if p.is_file()
+        and "__pycache__" not in p.parts
+        and p.suffix != ".pyc"
+        and not any(part.startswith(".") for part in p.relative_to(DROPIN_ROOT).parts)
+    ]
     missing: list[str] = []
-
-    for src in sorted(DROPIN_ROOT.rglob("*")):
-        if not src.is_file() or "__pycache__" in src.parts:
-            continue
-        rel = src.relative_to(DROPIN_ROOT)  # keeps the leading "vllm/"
-        dst = vllm_dir / rel
-        if not dst.is_file():
-            missing.append(str(rel))
-        elif filecmp.cmp(src, dst, shallow=False):
-            same.append(str(rel))
+    diffs: list[str] = []
+    for src in files:
+        rel = src.relative_to(DROPIN_ROOT)
+        if pkg_direct:
+            if rel.parts[0] != "vllm":
+                continue
+            dst = target / Path(*rel.parts[1:])
         else:
-            diff.append(str(rel))
+            dst = target / rel
+        if not dst.is_file():
+            missing.append(rel.as_posix())
+        elif src.read_bytes() != dst.read_bytes():
+            diffs.append(rel.as_posix())
 
-    for rel in same:
-        if not args.quiet:
-            print(f"  SAME    {rel}")
-    for rel in diff:
-        print(f"  DIFF    {rel}")
-    for rel in missing:
-        print(f"  MISSING {rel}")
-
-    print()
-    print(f"{len(same)} same, {len(diff)} diff, {len(missing)} missing")
-    if diff or missing:
-        print()
-        print("hint: re-apply patches/vllm-sm80-deepinfer.patch or re-copy the drop-ins")
+    if missing or diffs:
+        for m in missing:
+            print(f"MISSING: {m}")
+        for d in diffs:
+            print(f"DIFF:    {d}")
+        print(f"FAIL: {len(missing)} missing, {len(diffs)} diff across {len(files)} drop-in files")
         return 1
+
+    if not args.quiet:
+        print(f"OK: {len(files)} drop-in files matched cleanly ({0} diff, {0} missing).")
     return 0
 
 

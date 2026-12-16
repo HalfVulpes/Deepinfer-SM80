@@ -1,0 +1,2976 @@
+diff --git a/vllm/models/deepseek_v41/common/engram.py b/vllm/models/deepseek_v41/common/engram.py
+index 4bea4a9..8388351 100644
+--- a/vllm/models/deepseek_v41/common/engram.py
++++ b/vllm/models/deepseek_v41/common/engram.py
+@@ -21,16 +21,24 @@ import ctypes
+ import mmap
+ import os
+ import platform
++import queue
+ import sys
+ import tempfile
++import threading
+ import weakref
+ from collections.abc import Callable
+-from contextlib import ExitStack
++from contextlib import ExitStack, contextmanager
++from datetime import timedelta
++from functools import cache
++from pathlib import Path
+ 
+ import numpy as np
+ import torch
++import torch.distributed as dist
+ from torch import nn
+ 
++import vllm.envs as envs
++
+ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+ from vllm.config import VllmConfig, get_current_vllm_config
+ from vllm.distributed import (
+@@ -39,6 +47,7 @@ from vllm.distributed import (
+     get_engram_dp_size,
+     get_tensor_model_parallel_rank,
+     get_tensor_model_parallel_world_size,
++    get_tp_group,
+     tensor_model_parallel_all_gather,
+ )
+ from vllm.distributed.device_communicators.shm_broadcast import (
+@@ -282,6 +291,7 @@ def _hash_ids_kernel(
+     position_stride,
+     query_stride,
+     num_query_rows,
++    map_size,
+     MAX_NGRAM: tl.constexpr,
+     num_heads,
+     BLOCK_T: tl.constexpr,
+@@ -313,7 +323,7 @@ def _hash_ids_kernel(
+         hi = tl.where(active & ~right, mid, hi)
+     req = tl.minimum(lo, num_query_rows - 1).to(tl.int64)
+     chunk_idx = tl.load(query_start_loc + req * query_stride)
+-    chunk_idx = tl.minimum(chunk_idx, num_tokens - 1).to(tl.int64)
++    chunk_idx = tl.maximum(0, tl.minimum(chunk_idx, num_tokens - 1)).to(tl.int64)
+     chunk_start = tl.load(positions + chunk_idx * position_stride)
+     position = tl.load(positions + token * position_stride, valid, other=0).to(tl.int64)
+     head = tl.arange(0, BLOCK_H)
+@@ -326,7 +336,10 @@ def _hash_ids_kernel(
+         batch_token = tl.load(
+             input_ids + batch_idx * input_stride, valid & in_batch, other=0
+         )
+-        batch_source = tl.load(token_map + batch_token, valid & in_batch, other=0)
++        # Unknown VL sentinels block older context just like explicit dead
++        # tokens. Never clamp them to a live token_map entry.
++        mapped = valid & in_batch & (batch_token >= 0) & (batch_token < map_size)
++        batch_source = tl.load(token_map + batch_token, mapped, other=dead_id)
+         batch_dead = tl.load(
+             dead_mask + batch_idx * mask_stride, valid & in_batch, other=False
+         )
+@@ -340,7 +353,7 @@ def _hash_ids_kernel(
+             in_window,
+             other=-1,
+         )
+-        known = in_window & (window_token >= 0)
++        known = in_window & (window_token >= 0) & (window_token < map_size)
+         window_source = tl.load(token_map + window_token, known, other=0)
+         window_dead = tl.load(
+             lookback_dead_mask
+@@ -349,10 +362,12 @@ def _hash_ids_kernel(
+             known,
+             other=False,
+         )
+-        window_source = tl.where(window_dead, dead_id, window_source)
++        # Negative window IDs denote missing history. Positive out-of-map
++        # sentinels have the same blocking semantics across chunk boundaries.
++        window_source = tl.where(window_dead | ~known, dead_id, window_source)
+ 
+         source = tl.where(
+-            in_batch, batch_source, tl.where(known, window_source, pad_id)
++            in_batch, batch_source, tl.where(in_window & (window_token >= 0), window_source, pad_id)
+         ).to(tl.int64)
+         blocked |= (lookback < 0) | (source == dead_id)
+         value = tl.where(blocked, pad_id, source)
+@@ -462,6 +477,8 @@ class NgramHashState(nn.Module):
+         )
+         if num_tokens == 0:
+             return output
++        if query_start_loc.numel() < 2:
++            raise ValueError("Missing Engram query boundaries")
+         _hash_ids_kernel[(triton.cdiv(num_tokens, 32), num_layers)](
+             input_ids,
+             self.token_map,
+@@ -481,6 +498,7 @@ class NgramHashState(nn.Module):
+             position_stride=positions.stride(0),
+             query_stride=query_start_loc.stride(0),
+             num_query_rows=query_start_loc.numel() - 1,
++            map_size=self.token_map.numel(),
+             MAX_NGRAM=max_ngram,
+             num_heads=num_heads,
+             BLOCK_T=32,
+@@ -496,6 +514,483 @@ class NgramHashState(nn.Module):
+         return output
+ 
+ 
++def _engram_prefetch_sms() -> int:
++    return int(os.environ.get("VLLM_DSV41_ENGRAM_PREFETCH_SMS", "0"))
++
++
++def _engram_numa_bind_enabled() -> bool:
++    return os.environ.get("VLLM_DSV41_ENGRAM_NUMA_BIND", "1") == "1"
++
++
++def _engram_packed_host_enabled() -> bool:
++    return os.environ.get("VLLM_DSV41_ENGRAM_PACKED_HOST", "1") == "1"
++
++
++def _engram_packed_stride(min_row_bytes: int) -> int:
++    default_stride = min_row_bytes
++    stride = int(
++        os.environ.get("VLLM_DSV41_ENGRAM_PACKED_STRIDE", str(default_stride))
++    )
++    if stride < min_row_bytes:
++        raise ValueError(
++            f"VLLM_DSV41_ENGRAM_PACKED_STRIDE={stride} < minimum row size {min_row_bytes}"
++        )
++    if stride % 8:
++        logger.warning("Engram packed stride %d is not 8-byte aligned, using byte copies", stride)
++    return stride
++
++
++def _engram_cpu_prefetch_enabled() -> bool:
++    return os.environ.get("VLLM_DSV41_ENGRAM_CPU_PREFETCH", "0") == "1"
++
++
++def _engram_cpu_min_tokens() -> int:
++    return max(1, int(os.environ.get("VLLM_DSV41_ENGRAM_CPU_MIN_TOKENS", "256")))
++
++
++def _engram_cpu_compact_h2d_enabled() -> bool:
++    return os.environ.get("VLLM_DSV41_ENGRAM_CPU_COMPACT_H2D", "0") == "1"
++
++
++def _is_graph_capture_active() -> bool:
++    if torch.cuda.is_current_stream_capturing():
++        return True
++    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
++
++    # Treat the entire BreakableCUDAGraphCapture scope (including eager breaks)
++    # as capture-active so CPU background prefetch threads are never launched
++    # right before the next segment re-enters global CUDA graph capture.
++    return BreakableCUDAGraphCapture.current() is not None
++
++
++def _parse_cpulist(cpulist: str) -> set[int]:
++    cpus: set[int] = set()
++    for part in cpulist.split(","):
++        part = part.strip()
++        if not part:
++            continue
++        if "-" in part:
++            lo_s, hi_s = part.split("-", 1)
++            cpus.update(range(int(lo_s), int(hi_s) + 1))
++        else:
++            cpus.add(int(part))
++    return cpus
++
++
++def _get_cuda_device_numa_info(
++    device_index: int | None = None,
++) -> tuple[str, int, set[int]] | None:
++    """Return `(pci_bus_id, numa_node, node_cpus)` for `device_index`, or None."""
++    try:
++        from cuda.bindings import runtime as cudart
++    except ImportError:
++        return None
++    try:
++        if device_index is None:
++            device_index = torch.accelerator.current_device_index()
++        err, raw_bus = cudart.cudaDeviceGetPCIBusId(64, int(device_index))
++        if int(err) != 0:
++            return None
++        if isinstance(raw_bus, bytes):
++            pci = raw_bus.split(b"\x00", 1)[0].decode("ascii").strip().lower()
++        else:
++            pci = str(raw_bus).split("\x00", 1)[0].strip().lower()
++        if not pci:
++            return None
++
++        candidates = [pci]
++        if pci.startswith("00000000:"):
++            candidates.append("0000:" + pci[9:])
++        elif pci.startswith("0000:"):
++            candidates.append("00000000:" + pci[5:])
++
++        numa_node = -1
++        resolved_pci = pci
++        for cand in candidates:
++            numa_path = Path(f"/sys/bus/pci/devices/{cand}/numa_node")
++            if numa_path.is_file():
++                numa_node = int(numa_path.read_text().strip())
++                resolved_pci = cand
++                break
++        if numa_node < 0:
++            return None
++
++        cpulist_path = Path(f"/sys/devices/system/node/node{numa_node}/cpulist")
++        if not cpulist_path.is_file():
++            return None
++        cpus = _parse_cpulist(cpulist_path.read_text().strip())
++        if not cpus:
++            return None
++        return resolved_pci, numa_node, cpus
++    except Exception:
++        return None
++
++
++def _node_free_bytes(node: int) -> int:
++    # System-wide free memory cannot guarantee space on a particular node.
++    try:
++        path = Path(f"/sys/devices/system/node/node{node}/meminfo")
++        for line in path.read_text().splitlines():
++            if "MemFree:" in line:
++                return int(line.split()[-2]) * 1024
++    except (OSError, ValueError, IndexError):
++        pass
++    return 0
++
++
++@contextmanager
++def _numa_bind_current_gpu(
++    device_index: int | None = None, strict_bind: bool = True, total_bytes: int = 0
++):
++    """Bind CPU affinity & NUMA mempolicy during host alloc."""
++    if not _engram_numa_bind_enabled() or not hasattr(os, "sched_getaffinity"):
++        logger.info("Engram NUMA policy unchanged")
++        yield None
++        return
++    info = _get_cuda_device_numa_info(device_index)
++    if info is None:
++        logger.info("Engram NUMA policy unchanged")
++        yield None
++        return
++    pci, numa_node, node_cpus = info
++    try:
++        orig_affinity = os.sched_getaffinity(0)
++    except OSError:
++        logger.info("Engram NUMA policy unchanged")
++        yield None
++        return
++
++    libc = None
++    saved_pol = False
++    orig_mode = ctypes.c_int(0)
++    orig_mask = ctypes.c_ulong(0)
++    if (
++        platform.system() == "Linux"
++        and platform.machine().lower() in ("x86_64", "amd64")
++        and 0 <= numa_node < 63
++    ):
++        try:
++            libc = ctypes.CDLL("libc.so.6", use_errno=True)
++            SYS_set_mempolicy, SYS_get_mempolicy = 238, 239
++            MPOL_PREFERRED, MPOL_BIND = 1, 2
++            rc = libc.syscall(
++                ctypes.c_long(SYS_get_mempolicy),
++                ctypes.byref(orig_mode),
++                ctypes.byref(orig_mask),
++                ctypes.c_ulong(64),
++                ctypes.c_void_p(0),
++                ctypes.c_ulong(0),
++            )
++            if rc == 0:
++                target_mask = ctypes.c_ulong(1 << numa_node)
++                can_bind = strict_bind and 0 < total_bytes <= _node_free_bytes(numa_node)
++                pol_mode = MPOL_BIND if can_bind else MPOL_PREFERRED
++                rc_set = libc.syscall(
++                    ctypes.c_long(SYS_set_mempolicy),
++                    ctypes.c_int(pol_mode),
++                    ctypes.byref(target_mask),
++                    ctypes.c_ulong(64),
++                )
++                if rc_set != 0 and can_bind:
++                    pol_mode = MPOL_PREFERRED
++                    rc_set = libc.syscall(
++                        ctypes.c_long(SYS_set_mempolicy), ctypes.c_int(MPOL_PREFERRED),
++                        ctypes.byref(target_mask), ctypes.c_ulong(64),
++                    )
++                saved_pol = rc_set == 0
++        except Exception:
++            saved_pol = False
++
++    bound = False
++    try:
++        intersect = node_cpus & orig_affinity
++        if intersect:
++            try:
++                os.sched_setaffinity(0, intersect)
++                bound = True
++            except OSError:
++                pass
++        policy = "unchanged"
++        if saved_pol:
++            policy = "MPOL_BIND" if pol_mode == MPOL_BIND else "MPOL_PREFERRED"
++        logger.info("Engram PCI %s node %d allocation %d bytes, policy %s",
++                    pci, numa_node, total_bytes, policy)
++        yield (pci, numa_node) if saved_pol else None
++    finally:
++        if saved_pol and libc is not None:
++            try:
++                if orig_mode.value == 0:
++                    restored = libc.syscall(
++                        ctypes.c_long(238),
++                        ctypes.c_int(0),
++                        ctypes.c_void_p(0),
++                        ctypes.c_ulong(0),
++                    )
++                else:
++                    restored = libc.syscall(
++                        ctypes.c_long(238),
++                        orig_mode,
++                        ctypes.byref(orig_mask),
++                        ctypes.c_ulong(64),
++                    )
++                if restored != 0:
++                    logger.warning("Failed to restore Engram NUMA policy")
++            except Exception:
++                logger.warning("Failed to restore Engram NUMA policy", exc_info=True)
++        if bound:
++            try:
++                os.sched_setaffinity(0, orig_affinity)
++            except OSError:
++                logger.warning("Failed to restore Engram CPU affinity", exc_info=True)
++
++
++_CPU_GATHER_LIB: ctypes.CDLL | None = None
++_CPU_GATHER_LOCK = threading.Lock()
++
++
++def _load_engram_cpu_lib() -> ctypes.CDLL:
++    """Load the prebuilt `engram_cpu_gather.cpp` (`engram_cpu_gather_bf16`)."""
++    global _CPU_GATHER_LIB
++    if _CPU_GATHER_LIB is not None:
++        return _CPU_GATHER_LIB
++    with _CPU_GATHER_LOCK:
++        if _CPU_GATHER_LIB is not None:
++            return _CPU_GATHER_LIB
++
++        here = Path(__file__).resolve().parent
++        prebuilt = here / "_dsv41_engram_cpu.so"
++        lib = ctypes.CDLL(str(prebuilt))
++        lib.engram_cpu_gather_bf16.argtypes = [
++            ctypes.c_void_p,
++            ctypes.c_int64,
++            ctypes.c_void_p,
++            ctypes.c_int64,
++            ctypes.c_void_p,
++            ctypes.c_void_p,
++            ctypes.c_int64,
++            ctypes.c_int64,
++            ctypes.c_int64,
++            ctypes.c_int64,
++            ctypes.c_int64,
++            ctypes.c_int64,
++            ctypes.c_int64,
++            ctypes.c_int,
++        ]
++        lib.engram_cpu_gather_bf16.restype = None
++        lib.engram_cpu_gather_fp8.argtypes = [
++            ctypes.c_void_p,
++            ctypes.c_int64,
++            ctypes.c_void_p,
++            ctypes.c_int64,
++            ctypes.c_void_p,
++            ctypes.c_void_p,
++            ctypes.c_void_p,
++            ctypes.c_int64,
++            ctypes.c_int64,
++            ctypes.c_int64,
++            ctypes.c_int64,
++            ctypes.c_int64,
++            ctypes.c_int64,
++            ctypes.c_int64,
++            ctypes.c_int,
++        ]
++        lib.engram_cpu_gather_fp8.restype = None
++        _CPU_GATHER_LIB = lib
++        return lib
++
++
++_CPU_PROBE_LOCK = threading.Lock()
++_cpu_lib_available: bool | None = None
++
++
++def _probe_engram_cpu_lib() -> bool:
++    global _cpu_lib_available
++    with _CPU_PROBE_LOCK:
++        if _cpu_lib_available is None:
++            try:
++                _load_engram_cpu_lib()
++            except (OSError, AttributeError) as exc:
++                logger.warning("Engram CPU helper unavailable (%s), using GPU UVA lookup", exc)
++                _cpu_lib_available = False
++            else:
++                _cpu_lib_available = True
++        return _cpu_lib_available
++
++
++class _AsyncPrefetchTask:
++    __slots__ = ("done", "exc")
++
++    def __init__(self) -> None:
++        self.done = threading.Event()
++        self.exc: BaseException | None = None
++
++    def wait(self) -> None:
++        self.done.wait()
++        if self.exc is not None:
++            raise self.exc
++
++
++class _EngramAsyncWorker:
++    """Lightweight single-thread daemon worker for async CPU gather + H2D."""
++
++    def __init__(self, device_index: int) -> None:
++        self._q: queue.SimpleQueue = queue.SimpleQueue()
++        self._thread = threading.Thread(
++            target=self._loop, args=(device_index, self._q),
++            name="dsv41-engram-cpu-prefetch", daemon=True
++        )
++        self._thread.start()
++
++        weakref.finalize(self, self._q.put, None).atexit = False
++
++    @staticmethod
++    def _loop(device_index: int, jobs: queue.SimpleQueue) -> None:
++        initialized = False
++        with torch.inference_mode():
++            while True:
++                job = jobs.get()
++                if job is None:
++                    return
++                fn, task = job
++                del job
++                try:
++                    if not initialized:
++                        torch.cuda.set_device(device_index)
++                        initialized = True
++                    fn()
++                except BaseException as exc:
++                    task.exc = exc
++                finally:
++                    task.done.set()
++                    del fn, task  # Release the completed closure before blocking.
++
++    def submit(self, fn) -> _AsyncPrefetchTask:
++        task = _AsyncPrefetchTask()
++        self._q.put((fn, task))
++        return task
++
++
++def _exact_pinned_tensor(
++    shape: tuple[int, ...],
++    dtype: torch.dtype,
++    device_index: int | None = None,
++) -> torch.Tensor | None:
++    """Pinned host tensor occupying exact byte size via cudaHostAllocMapped."""
++    try:
++        from cuda.bindings import runtime as cudart
++    except ImportError:
++        return None
++    nbytes = dtype.itemsize
++    for size in shape:
++        nbytes *= size
++    logger.info(
++        "Allocating mapped pinned host memory: %d bytes (%.2f GiB); "
++        "the driver faults and locks the pages, this can take a while...",
++        nbytes,
++        nbytes / 1024**3,
++    )
++    strict_bind = os.environ.get("VLLM_DSV41_ENGRAM_NUMA_STRICT", "0") == "1"
++    with _numa_bind_current_gpu(device_index, strict_bind=strict_bind, total_bytes=nbytes):
++        err, ptr = cudart.cudaHostAlloc(nbytes, int(cudart.cudaHostAllocMapped))
++    if int(err) != 0 and strict_bind and _engram_numa_bind_enabled():
++        with _numa_bind_current_gpu(device_index, strict_bind=False, total_bytes=nbytes):
++            err, ptr = cudart.cudaHostAlloc(nbytes, int(cudart.cudaHostAllocMapped))
++    if int(err) != 0:
++        return None
++    ptr = int(ptr)
++    try:
++        err, _ = cudart.cudaHostGetDevicePointer(ptr, 0)
++        err_attr, attr = cudart.cudaPointerGetAttributes(ptr)
++        if (
++            int(err) != 0
++            or int(err_attr) != 0
++            or attr.type != cudart.cudaMemoryType.cudaMemoryTypeHost
++        ):
++            raise RuntimeError("invalid mapped host allocation")
++        buf = (ctypes.c_char * nbytes).from_address(ptr)
++        tensor = torch.frombuffer(buf, dtype=torch.uint8).view(dtype).view(shape)
++        torch.cuda.init()
++        if not tensor.is_pinned():
++            raise RuntimeError("cudaHostAlloc memory not reported as pinned")
++    except Exception:
++        cudart.cudaFreeHost(ptr)
++        return None
++    # frombuffer retains buf through all storage aliases, including Parameters.
++    weakref.finalize(buf, cudart.cudaFreeHost, ptr).atexit = False
++    logger.info(
++        "Engram pinned host memory at exact size: %d bytes (%.2f GiB)",
++        nbytes,
++        nbytes / 1024**3,
++    )
++    return tensor
++
++
++def _file_backed_shard(src: torch.Tensor) -> bool:
++    """Require one regular file mapping with no private anonymous COW pages."""
++    if src.device.type != "cpu" or not src.is_contiguous() or not src.numel():
++        return False
++    start = src.data_ptr()
++    end = start + src.nbytes
++    try:
++        with open("/proc/self/smaps", encoding="utf-8", errors="replace") as maps:
++            matched = False
++            for line in maps:
++                if matched and line.startswith("Anonymous:"):
++                    return int(line.split()[1]) == 0
++                fields = line.split(None, 5)
++                if len(fields) != 6 or "-" not in fields[0]:
++                    continue
++                lo, hi = (int(v, 16) for v in fields[0].split("-"))
++                if lo <= start and end <= hi:
++                    path = fields[5].rstrip()
++                    if not (int(fields[4]) and path.startswith("/") and os.path.isfile(path)):
++                        return False
++                    matched = True
++    except (OSError, ValueError, IndexError):
++        pass
++    return False
++
++
++def _stream_copy_engram(dst: torch.Tensor, src: torch.Tensor) -> None:
++    """Release fully copied checkpoint pages, preserving anonymous storage."""
++    advice = None
++    if _file_backed_shard(src):
++        advice = getattr(ctypes.CDLL(None), "madvise", None)
++    page = mmap.PAGESIZE
++    first = (src.data_ptr() + page - 1) // page * page
++    last = (src.data_ptr() + src.nbytes) // page * page
++    if advice and first < last:
++        advice(ctypes.c_void_p(first), ctypes.c_size_t(last - first), mmap.MADV_SEQUENTIAL)
++    row_bytes = max(1, src.stride(0) * src.element_size())
++    rows_per_chunk = max((1 << 30) // row_bytes, 1)
++    prev_threads = torch.get_num_threads()
++    torch.set_num_threads(1)
++    dst_u8 = (
++        dst.view(torch.uint8)
++        if not dst.is_cuda and dst.element_size() == 1
++        else None
++    )
++    src_u8 = (
++        src.view(torch.uint8)
++        if dst_u8 is not None and src.element_size() == 1
++        else None
++    )
++    try:
++        for i in range(0, src.shape[0], rows_per_chunk):
++            j = min(i + rows_per_chunk, src.shape[0])
++            if dst_u8 is not None and src_u8 is not None:
++                dst_u8[i:j].copy_(src_u8[i:j])
++            else:
++                dst[i:j].copy_(src[i:j])
++            if advice:
++                done = min(last, (src.data_ptr() + j * row_bytes) // page * page)
++                if done > first:
++                    advice(ctypes.c_void_p(first), ctypes.c_size_t(done - first), mmap.MADV_DONTNEED)
++                    first = done
++    finally:
++        torch.set_num_threads(prev_threads)
++
++
+ def _engram_head_shard_weight_loader(
+     param: torch.nn.Parameter,
+     loaded_weight: torch.Tensor,
+@@ -522,6 +1017,10 @@ def _engram_head_shard_weight_loader(
+         for first in range(0, part_rows, rows):
+             part = slice(first, first + rows)
+             param.data[part].copy_(shard[part])
++    elif param.numel() > (1 << 30):
++        _stream_copy_engram(param.data, shard)
++    elif not param.data.is_cuda and param.data.element_size() == 1:
++        param.data.view(torch.uint8).copy_(shard.view(torch.uint8))
+     else:
+         param.data.copy_(shard)
+ 
+@@ -571,6 +1070,8 @@ def _engram_lookup_kernel(
+     WORD: tl.constexpr = tl.uint8,
+     PACKED_FP4: tl.constexpr = False,
+     SOFTWARE_FP8: tl.constexpr = False,
++    W_STRIDE_R: tl.constexpr = 0,
++    S_STRIDE_R: tl.constexpr = 0,
+ ):
+     """Gather FP8 or MXFP4 rows as dequantized BF16, or FP8 rows as packed
+     values/scales (copied WORD at a time).
+@@ -615,10 +1116,15 @@ def _engram_lookup_kernel(
+             else:
+                 row_weight = peer.to(tl.pointer_type(tl.float8e4nv))
+             row_scales = (peer + PEER_ROWS * ROW_BYTES).to(tl.pointer_type(tl.uint8))
++            row_weight += local * ROW_BYTES
++            row_scales += local * (DIM // QUANT_BLOCK)
+         else:
+-            row_weight, row_scales = weight, scales
+-        row_weight += local * ROW_BYTES
+-        row_scales += local * (DIM // QUANT_BLOCK)
++            w_stride_r: tl.constexpr = W_STRIDE_R if W_STRIDE_R > 0 else ROW_BYTES
++            s_stride_r: tl.constexpr = (
++                S_STRIDE_R if S_STRIDE_R > 0 else (DIM // QUANT_BLOCK)
++            )
++            row_weight = weight + local * w_stride_r
++            row_scales = scales + local * s_stride_r
+         if PACKED:
+             # Copy values and scales WORD at a time: one memory request a word.
+             word_bytes: tl.constexpr = WORD.primitive_bitwidth // 8
+@@ -639,12 +1145,13 @@ def _engram_lookup_kernel(
+                 mask=owned[:, None],
+                 other=0,
+             )
++            store_mask = valid[:, None]
+             tl.store(
+-                out_row[:, None] + value_words[None, :], values, mask=valid[:, None]
++                out_row[:, None] + value_words[None, :], values, mask=store_mask
+             )
+             out_row += DIM // word_bytes
+             tl.store(
+-                out_row[:, None] + scale_words[None, :], scale, mask=valid[:, None]
++                out_row[:, None] + scale_words[None, :], scale, mask=store_mask
+             )
+         else:
+             if PACKED_FP4:
+@@ -678,16 +1185,63 @@ def _engram_lookup_kernel(
+                 normal = ((magnitude << 20) + (120 << 23)).to(tl.float32, bitcast=True)
+                 subnormal = (magnitude & 7).to(tl.float32) * 0.001953125
+                 decoded = tl.where(magnitude < 8, subnormal, normal)
+-                decoded = tl.where((code & 0x80) != 0, -decoded, decoded)
++                decoded = tl.where(magnitude == 127, float("nan"), decoded)
++                bits = decoded.to(tl.int32, bitcast=True) | ((code & 0x80) << 24)
++                decoded = bits.to(tl.float32, bitcast=True)
+             else:
+                 decoded = values.to(tl.float32)
++            store_mask = valid[:, None]
+             tl.store(
+                 out + dst[:, None] * DIM + cols[None, :],
+                 (decoded * scale).to(tl.bfloat16),
+-                mask=valid[:, None],
++                mask=store_mask,
+             )
+ 
+ 
++@triton.jit
++def _engram_dequant_staged_kernel(
++    staged_w,
++    staged_s,
++    out,
++    num_rows,
++    DIM: tl.constexpr,
++    QUANT_BLOCK: tl.constexpr,
++    BLOCK_R: tl.constexpr,
++    GRID: tl.constexpr,
++):
++    """Dequantize contiguous HBM-staged [num_rows, DIM] fp8 + ue8m0 -> bf16."""
++    cols = tl.arange(0, DIM)
++    scale_cols = cols // QUANT_BLOCK
++    s_row_cols = DIM // QUANT_BLOCK
++    for base in tl.range(tl.program_id(0) * BLOCK_R, num_rows, GRID * BLOCK_R):
++        rows = base + tl.arange(0, BLOCK_R)
++        valid = rows < num_rows
++        row_i64 = rows.to(tl.int64)
++        code = tl.load(
++            staged_w + row_i64[:, None] * DIM + cols[None, :],
++            mask=valid[:, None],
++            other=0,
++        ).to(tl.int32)
++        magnitude = code & 0x7F
++        normal = ((magnitude << 20) + (120 << 23)).to(tl.float32, bitcast=True)
++        subnormal = (magnitude & 7).to(tl.float32) * 0.001953125
++        decoded = tl.where(magnitude < 8, subnormal, normal)
++        decoded = tl.where(magnitude == 127, float("nan"), decoded)
++        bits = decoded.to(tl.int32, bitcast=True) | ((code & 0x80) << 24)
++        decoded = bits.to(tl.float32, bitcast=True)
++        scale = tl.load(
++            staged_s + row_i64[:, None] * s_row_cols + scale_cols[None, :],
++            mask=valid[:, None],
++            other=0,
++        )
++        scale = (scale.to(tl.int32) << 23).to(tl.float32, bitcast=True)
++        tl.store(
++            out + row_i64[:, None] * DIM + cols[None, :],
++            (decoded * scale).to(tl.bfloat16),
++            mask=valid[:, None],
++        )
++
++
+ def engram_head_shard_rank() -> int:
+     """This rank's slot among the hash-head shards of one engram table.
+ 
+@@ -956,12 +1510,12 @@ def can_share_engram_tables(layout: EngramLayout, block_size: int = 32) -> bool:
+ 
+ def _allocate_huge_page_storage(num_bytes: int) -> torch.Tensor | None:
+     """Register prefaulted huge pages, or return None for pinned-memory fallback."""
+-    if sys.platform != "linux":
++    if sys.platform != "linux" or num_bytes <= 0:
+         return None
+     try:
+         mapping = mmap.mmap(-1, num_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+         mapping.madvise(mmap.MADV_HUGEPAGE)
+-    except OSError as exc:
++    except (OSError, AttributeError, ValueError) as exc:
+         logger.warning(
+             "Engram huge-page allocation failed (%s); using pinned memory.", exc
+         )
+@@ -972,7 +1526,11 @@ def _allocate_huge_page_storage(num_bytes: int) -> torch.Tensor | None:
+     owner[:: mmap.PAGESIZE] = 0
+     tensor = torch.from_numpy(owner)
+     pointer = tensor.data_ptr()
+-    result = torch.cuda.cudart().cudaHostRegister(pointer, num_bytes, 0)
++    try:
++        result = torch.cuda.cudart().cudaHostRegister(pointer, num_bytes, 0)
++    except (RuntimeError, OSError) as exc:
++        logger.warning("Engram host registration unavailable (%s)", exc)
++        return None
+     if result.value != 0:
+         logger.warning(
+             "Engram cudaHostRegister failed (%s); using pinned memory.", result
+@@ -1022,6 +1580,8 @@ class ParallelEngramEmbedding(nn.Module):
+         super().__init__()
+         assert head_sizes and all(size > 0 for size in head_sizes)
+         assert sum(head_sizes) <= num_embeddings
++        if block_size <= 0 or dim <= 0 or dim % block_size:
++            raise ValueError("Engram rows must contain complete quantization blocks")
+         assert not packed_fp4 or dim % 2 == 0
+         self.packed_fp4 = packed_fp4
+         self.row_bytes = dim // 2 if packed_fp4 else dim
+@@ -1066,8 +1626,12 @@ class ParallelEngramEmbedding(nn.Module):
+                 self._peer_group, self.dp_size = group, 1
+         if cpu_offload and not is_uva_available():
+             raise RuntimeError("Engram CPU offload requires UVA support")
+-        self._views: tuple[torch.Tensor, torch.Tensor] | None = None
+-        self._view_src: tuple[int, int] | None = None
++        self._cpu_lib_available = (
++            cpu_offload and not packed_fp4 and _engram_cpu_prefetch_enabled()
++            and _probe_engram_cpu_lib()
++        )
++        self._views: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
++        self._view_src: tuple[int, int, int] | None = None
+         self.num_embeddings = num_embeddings
+         self.dim = dim
+         self.block_size = block_size
+@@ -1094,9 +1658,29 @@ class ParallelEngramEmbedding(nn.Module):
+                 self.peer_rows, self.vocab_end_idx - row_start
+             )
+         self._skip_layerwise_reload = self.cpu_offload and self.peer_rows == 0
++        self._device_index = torch.accelerator.current_device_index()
++        self.local_valid_heads = max(
++            0, min(self.n_hash_cols - self.head_start, self.part_n_hash_cols)
++        )
+         self._num_sms = torch.cuda.get_device_properties(
+-            torch.accelerator.current_device_index()
++            self._device_index
+         ).multi_processor_count
++
++        # Lazy state for VLLM_DSV41_ENGRAM_CPU_PREFETCH=1.
++        self._cpu_cap: int = 0
++        self._cpu_compact_mode: bool = False
++        self._host_ids: torch.Tensor | None = None
++        self._host_bf16: torch.Tensor | None = None
++        self._host_fp8: torch.Tensor | None = None
++        self._host_scales: torch.Tensor | None = None
++        self._gpu_stage_fp8: torch.Tensor | None = None
++        self._gpu_stage_scales: torch.Tensor | None = None
++        self._ids_ready_event: torch.cuda.Event | None = None
++        self._h2d_done_event: torch.cuda.Event | None = None
++        self._h2d_in_flight: bool = False
++        self._async_worker: _EngramAsyncWorker | None = None
++        self._default_cpu_threads: int | None = None
++        self._packed_host: torch.Tensor | None = None
+         weight, scales = self._allocate_weights()
+         self.weight = nn.Parameter(weight, requires_grad=False)
+         self.weight_scale_inv = nn.Parameter(scales, requires_grad=False)
+@@ -1113,22 +1697,22 @@ class ParallelEngramEmbedding(nn.Module):
+             set_weight_attrs(self.weight, {"dummy_weight_value": 1.0})
+             # The ue8m0 encoding of scale 1.0 is exponent byte 127.
+             set_weight_attrs(self.weight_scale_inv, {"dummy_weight_value": 127})
++            if self._shared_memory is None:
++                mode_desc = "per rank"
++            else:
++                mode_desc = "shared across DP replicas via " + (
++                    ("HIP VMM" if current_platform.is_rocm() else "cuMem")
++                    if self._shared_memory.huge_pages
++                    else "/dev/shm"
++                )
+             logger.info(
+-                "Engram table offloaded to pinned host memory: %d rows x %d, "
+-                "%.2f GiB %s",
++                "Engram table offloaded to host memory: %d rows x %d, %.2f GiB (%s)",
+                 self.part_num_embeddings,
+                 dim,
+                 self.part_num_embeddings
+                 * (self.row_bytes + dim // block_size)
+                 / 1024**3,
+-                "per rank"
+-                if self._shared_memory is None
+-                else "shared across DP replicas via "
+-                + (
+-                    ("HIP VMM" if current_platform.is_rocm() else "cuMem")
+-                    if self._shared_memory.huge_pages
+-                    else "/dev/shm"
+-                ),
++                mode_desc,
+             )
+ 
+     def _get_shard_info(self) -> tuple[int, int]:
+@@ -1186,32 +1770,97 @@ class ParallelEngramEmbedding(nn.Module):
+             return storage.weight, storage.weight_scale_inv
+         # pin_memory rounds up to a power of two. ROCm pins huge pages either way.
+         if self.use_thp or current_platform.is_rocm():
++            strict_bind = os.environ.get("VLLM_DSV41_ENGRAM_NUMA_STRICT", "0") == "1"
++            if (
++                self.cpu_offload
++                and _engram_packed_host_enabled()
++                and current_platform.is_cuda()
++            ):
++                packed_stride = _engram_packed_stride(self.row_bytes + scale_dim)
++                total_bytes = self.part_num_embeddings * packed_stride
++                with _numa_bind_current_gpu(
++                    self._device_index, strict_bind=strict_bind, total_bytes=total_bytes
++                ):
++                    packed = _allocate_huge_page_storage(total_bytes)
++                if packed is None and strict_bind and _engram_numa_bind_enabled():
++                    with _numa_bind_current_gpu(
++                        self._device_index, strict_bind=False, total_bytes=total_bytes
++                    ):
++                        packed = _allocate_huge_page_storage(total_bytes)
++                if packed is not None:
++                    packed_host = packed.view(self.part_num_embeddings, packed_stride)
++                    self._packed = packed
++                    self._packed_host = packed_host
++                    return (
++                        packed_host[:, : self.row_bytes].view(weight_dtype),
++                        packed_host[:, self.row_bytes : self.row_bytes + scale_dim],
++                    )
+             weight_bytes = self.part_num_embeddings * self.row_bytes
+             scale_bytes = self.part_num_embeddings * scale_dim
+-            packed = _allocate_huge_page_storage(weight_bytes + scale_bytes)
++            with _numa_bind_current_gpu(self._device_index, strict_bind=False):
++                packed = _allocate_huge_page_storage(weight_bytes + scale_bytes)
+             if packed is not None:
+                 self._packed = packed
+                 return (
+                     packed[:weight_bytes].view(weight_dtype).view(-1, self.row_bytes),
+                     packed[weight_bytes:].view(-1, scale_dim),
+                 )
++        # Exact-size pinned allocation via cudaHostAllocMapped prevents PyTorch's
++        # CachingHostAllocator from rounding 23.6 GiB shards up to 32 GiB (which
++        # totals 256 GiB across 8 shards and OOMs 251 GiB hosts).
++        if getattr(envs, "VLLM_ENGRAM_EXACT_PIN", True) and current_platform.is_cuda():
++            if self.cpu_offload and _engram_packed_host_enabled():
++                packed_stride = _engram_packed_stride(self.row_bytes + scale_dim)
++                packed_host = _exact_pinned_tensor(
++                    (self.part_num_embeddings, packed_stride),
++                    torch.uint8,
++                    self._device_index,
++                )
++                if packed_host is not None:
++                    self._packed_host = packed_host
++                    return (
++                        packed_host[:, : self.row_bytes].view(weight_dtype),
++                        packed_host[:, self.row_bytes : self.row_bytes + scale_dim],
++                    )
++            w_exact = _exact_pinned_tensor(
++                (self.part_num_embeddings, self.row_bytes),
++                weight_dtype,
++                self._device_index,
++            )
++            s_exact = (
++                _exact_pinned_tensor(
++                    (self.part_num_embeddings, scale_dim),
++                    torch.uint8,
++                    self._device_index,
++                )
++                if w_exact is not None
++                else None
++            )
++            if w_exact is not None and s_exact is not None:
++                return w_exact, s_exact
++            del w_exact, s_exact
++            logger.warning(
++                "Exact-size pinned allocation failed; falling back to "
++                "torch's pinned allocator, which rounds up to the next power of two."
++            )
+         # Model initialization may be inside a CUDA device context.
+-        return (
+-            torch.empty(
+-                self.part_num_embeddings,
+-                self.row_bytes,
+-                dtype=weight_dtype,
+-                device="cpu",
+-                pin_memory=True,
+-            ),
+-            torch.empty(
+-                self.part_num_embeddings,
+-                scale_dim,
+-                dtype=torch.uint8,
+-                device="cpu",
+-                pin_memory=True,
+-            ),
+-        )
++        with _numa_bind_current_gpu(self._device_index, strict_bind=False):
++            return (
++                torch.empty(
++                    self.part_num_embeddings,
++                    self.row_bytes,
++                    dtype=weight_dtype,
++                    device="cpu",
++                    pin_memory=True,
++                ),
++                torch.empty(
++                    self.part_num_embeddings,
++                    scale_dim,
++                    dtype=torch.uint8,
++                    device="cpu",
++                    pin_memory=True,
++                ),
++            )
+ 
+     def process_weights_after_loading(self) -> None:
+         """Peers read this table's rows directly, so serve only once every GPU
+@@ -1247,15 +1896,309 @@ class ParallelEngramEmbedding(nn.Module):
+             return self._shared_memory.get_views(self.weight, self.weight_scale_inv)
+         if not self.cpu_offload:
+             return self.weight.data, self.weight_scale_inv.data
+-        src = (self.weight.data_ptr(), self.weight_scale_inv.data_ptr())
++        packed_ptr = (
++            self._packed_host.data_ptr() if self._packed_host is not None else 0
++        )
++        src = (self.weight.data_ptr(), self.weight_scale_inv.data_ptr(), packed_ptr)
+         if self._view_src != src:
+-            self._views = (
+-                get_accelerator_view_from_cpu_tensor(self.weight.data),
+-                get_accelerator_view_from_cpu_tensor(self.weight_scale_inv.data),
+-            )
++            scale_dim = self.dim // self.block_size
++            if (
++                self._packed_host is not None
++                and self.weight.data_ptr() == packed_ptr
++                and self.weight_scale_inv.data_ptr() == packed_ptr + self.row_bytes
++            ):
++                packed_uva = get_accelerator_view_from_cpu_tensor(self._packed_host)
++                gpu_views = (
++                    packed_uva[:, : self.row_bytes].view(self.weight.dtype),
++                    packed_uva[:, self.row_bytes : self.row_bytes + scale_dim],
++                )
++            else:
++                gpu_views = (
++                    get_accelerator_view_from_cpu_tensor(self.weight.data),
++                    get_accelerator_view_from_cpu_tensor(self.weight_scale_inv.data),
++                )
++            # Detached CPU aliases retain the original storage across parameter
++            # replacement. Tie them to escaped UVA aliases as well as the cache.
++            owners = (self.weight.detach(), self.weight_scale_inv.detach())
++            for view in gpu_views:
++                view.untyped_storage()._engram_owners = owners
++            self._views = (*gpu_views, *owners)
+             self._view_src = src
+         assert self._views is not None
+-        return self._views
++        return self._views[:2]
++
++    def _resolve_cpu_threads(self) -> int:
++        configured = int(os.environ.get("VLLM_DSV41_ENGRAM_CPU_THREADS", "0"))
++        if configured > 0:
++            return configured
++        if self._default_cpu_threads is None:
++            info = _get_cuda_device_numa_info(self._device_index)
++            if info is not None:
++                ncpus = len(info[2])
++            elif hasattr(os, "sched_getaffinity"):
++                ncpus = len(os.sched_getaffinity(0))
++            else:
++                ncpus = os.cpu_count() or 8
++            self._default_cpu_threads = min(24, max(1, ncpus // 2))
++        return self._default_cpu_threads
++
++    def should_use_cpu_prefetch(self, num_tokens: int) -> bool:
++        return (
++            self.cpu_offload
++            and not self.packed_fp4
++            and self.dp_size == 1
++            and not self.peer_rows
++            and self._shared_memory is None
++            and self._cpu_lib_available
++            and _engram_cpu_prefetch_enabled()
++            and num_tokens >= _engram_cpu_min_tokens()
++            and not self.weight.is_cuda
++            and not self.weight_scale_inv.is_cuda
++            and not _is_graph_capture_active()
++        )
++
++    def _ensure_cpu_staging(self, num_tokens: int, device: torch.device) -> bool:
++        compact = _engram_cpu_compact_h2d_enabled()
++        if self._ids_ready_event is None:
++            self._ids_ready_event = torch.cuda.Event()
++            self._h2d_done_event = torch.cuda.Event()
++        has_buf = (
++            self._host_fp8 is not None if compact else self._host_bf16 is not None
++        )
++        if (
++            num_tokens <= self._cpu_cap
++            and has_buf
++            and self._cpu_compact_mode == compact
++        ):
++            return compact
++        if self._h2d_in_flight and self._h2d_done_event is not None:
++            self._h2d_done_event.synchronize()
++            self._h2d_in_flight = False
++        new_cap = max(4096, 1 << (num_tokens - 1).bit_length())
++        valid_h = max(1, self.local_valid_heads)
++        s_cols = self.dim // self.block_size
++        with _numa_bind_current_gpu(self._device_index, strict_bind=False):
++            self._host_ids = torch.empty(
++                (new_cap, valid_h),
++                dtype=torch.int64,
++                device="cpu",
++                pin_memory=True,
++            )
++            if compact:
++                self._host_fp8 = torch.empty(
++                    (new_cap, self.part_n_hash_cols, self.dim),
++                    dtype=torch.uint8,
++                    device="cpu",
++                    pin_memory=True,
++                )
++                self._host_scales = torch.empty(
++                    (new_cap, self.part_n_hash_cols, s_cols),
++                    dtype=torch.uint8,
++                    device="cpu",
++                    pin_memory=True,
++                )
++                self._host_bf16 = None
++            else:
++                self._host_bf16 = torch.empty(
++                    (new_cap, self.part_n_hash_cols, self.dim),
++                    dtype=torch.bfloat16,
++                    device="cpu",
++                    pin_memory=True,
++                )
++                self._host_fp8 = None
++                self._host_scales = None
++        if compact:
++            self._gpu_stage_fp8 = torch.empty(
++                (new_cap, self.part_n_hash_cols, self.dim),
++                dtype=torch.uint8,
++                device=device,
++            )
++            self._gpu_stage_scales = torch.empty(
++                (new_cap, self.part_n_hash_cols, s_cols),
++                dtype=torch.uint8,
++                device=device,
++            )
++        else:
++            self._gpu_stage_fp8 = None
++            self._gpu_stage_scales = None
++        self._cpu_cap = new_cap
++        self._cpu_compact_mode = compact
++        return compact
++
++    def _run_cpu_gather_kernel(self, num_tokens: int, compact: bool) -> None:
++        assert self._host_ids is not None
++        lib = _load_engram_cpu_lib()
++        w_data = self.weight.data
++        s_data = self.weight_scale_inv.data
++        if not (
++            w_data.device.type == s_data.device.type == "cpu"
++            and w_data.element_size() == s_data.element_size() == 1
++            and w_data.stride(1) == s_data.stride(1) == 1
++            and w_data.shape == (self.part_num_embeddings, self.dim)
++            and s_data.shape == (self.part_num_embeddings, self.dim // self.block_size)
++            and self.vocab_end_idx - self.vocab_start_idx == self.part_num_embeddings
++            and 0 <= num_tokens <= self._cpu_cap
++        ):
++            raise ValueError("Invalid host gather storage")
++        if compact:
++            assert self._host_fp8 is not None and self._host_scales is not None
++            lib.engram_cpu_gather_fp8(
++                ctypes.c_void_p(w_data.data_ptr()),
++                w_data.stride(0),
++                ctypes.c_void_p(s_data.data_ptr()),
++                s_data.stride(0),
++                ctypes.c_void_p(self._host_ids.data_ptr()),
++                ctypes.c_void_p(self._host_fp8.data_ptr()),
++                ctypes.c_void_p(self._host_scales.data_ptr()),
++                self.vocab_start_idx,
++                self.vocab_end_idx,
++                num_tokens,
++                self.part_n_hash_cols,
++                self.local_valid_heads,
++                self.dim,
++                self.block_size,
++                self._resolve_cpu_threads(),
++            )
++        else:
++            assert self._host_bf16 is not None
++            lib.engram_cpu_gather_bf16(
++                ctypes.c_void_p(w_data.data_ptr()),
++                w_data.stride(0),
++                ctypes.c_void_p(s_data.data_ptr()),
++                s_data.stride(0),
++                ctypes.c_void_p(self._host_ids.data_ptr()),
++                ctypes.c_void_p(self._host_bf16.data_ptr()),
++                self.vocab_start_idx,
++                self.vocab_end_idx,
++                num_tokens,
++                self.part_n_hash_cols,
++                self.local_valid_heads,
++                self.dim,
++                self.block_size,
++                self._resolve_cpu_threads(),
++            )
++
++    def _upload_cpu_gathered(
++        self, num_tokens: int, out: torch.Tensor, compact: bool, background: bool
++    ) -> None:
++        if compact:
++            assert (
++                self._host_fp8 is not None
++                and self._host_scales is not None
++                and self._gpu_stage_fp8 is not None
++                and self._gpu_stage_scales is not None
++            )
++            self._gpu_stage_fp8[:num_tokens].copy_(
++                self._host_fp8[:num_tokens], non_blocking=True
++            )
++            self._gpu_stage_scales[:num_tokens].copy_(
++                self._host_scales[:num_tokens], non_blocking=True
++            )
++            rows = num_tokens * self.part_n_hash_cols
++            tiles = triton.cdiv(rows, 16)
++            if background:
++                pref_sms = _engram_prefetch_sms()
++                sm_budget = (
++                    min(self._num_sms, pref_sms)
++                    if pref_sms > 0
++                    else min(self._num_sms, 8)
++                )
++            else:
++                sm_budget = self._num_sms
++            grid = min(tiles, sm_budget)
++            _engram_dequant_staged_kernel[(grid,)](
++                self._gpu_stage_fp8,
++                self._gpu_stage_scales,
++                out,
++                rows,
++                DIM=self.dim,
++                QUANT_BLOCK=self.block_size,
++                BLOCK_R=16,
++                GRID=grid,
++            )
++        else:
++            assert self._host_bf16 is not None
++            out.copy_(self._host_bf16[:num_tokens], non_blocking=True)
++
++    def _cpu_lookup_sync(self, indices: torch.Tensor, out: torch.Tensor) -> None:
++        num_tokens = indices.shape[0]
++        if num_tokens == 0:
++            return
++        compact = self._ensure_cpu_staging(num_tokens, out.device)
++        assert (
++            self._host_ids is not None
++            and self._ids_ready_event is not None
++            and self._h2d_done_event is not None
++        )
++        stream = torch.cuda.current_stream(out.device)
++        if self.local_valid_heads > 0:
++            h_end = self.head_start + self.local_valid_heads
++            ids_contig = (
++                indices[:, self.head_start : h_end].to(dtype=torch.int64).contiguous()
++            )
++            self._host_ids[:num_tokens, : self.local_valid_heads].copy_(
++                ids_contig, non_blocking=True
++            )
++            self._ids_ready_event.record(stream)
++            self._ids_ready_event.synchronize()
++        if self._h2d_in_flight:
++            self._h2d_done_event.synchronize()
++            self._h2d_in_flight = False
++        self._run_cpu_gather_kernel(num_tokens, compact)
++        self._upload_cpu_gathered(num_tokens, out, compact, background=False)
++        self._h2d_done_event.record(stream)
++        self._h2d_in_flight = True
++
++    def submit_cpu_prefetch(
++        self,
++        indices: torch.Tensor,
++        out: torch.Tensor,
++        prefetch_stream: torch.cuda.Stream,
++        start_event: torch.cuda.Event,
++        done_event: torch.cuda.Event,
++    ) -> _AsyncPrefetchTask:
++        num_tokens = indices.shape[0]
++        compact = self._ensure_cpu_staging(num_tokens, out.device)
++        if self._async_worker is None:
++            self._async_worker = _EngramAsyncWorker(out.device.index or 0)
++        assert (
++            self._host_ids is not None
++            and self._ids_ready_event is not None
++            and self._h2d_done_event is not None
++        )
++        ids_ready = self._ids_ready_event
++        h2d_done = self._h2d_done_event
++        ids_contig: torch.Tensor | None = None
++
++        with torch.cuda.stream(prefetch_stream):
++            prefetch_stream.wait_event(start_event)
++            if self.local_valid_heads > 0:
++                h_end = self.head_start + self.local_valid_heads
++                ids_contig = (
++                    indices[:, self.head_start : h_end]
++                    .to(dtype=torch.int64)
++                    .contiguous()
++                )
++                self._host_ids[:num_tokens, : self.local_valid_heads].copy_(
++                    ids_contig, non_blocking=True
++                )
++                ids_ready.record(prefetch_stream)
++
++        def _worker_job() -> None:
++            _keep_alive = ids_contig
++            if _keep_alive is not None:
++                ids_ready.synchronize()
++            if self._h2d_in_flight:
++                h2d_done.synchronize()
++                self._h2d_in_flight = False
++            self._run_cpu_gather_kernel(num_tokens, compact)
++            with torch.cuda.stream(prefetch_stream):
++                self._upload_cpu_gathered(num_tokens, out, compact, background=True)
++                h2d_done.record(prefetch_stream)
++                self._h2d_in_flight = True
++                done_event.record(prefetch_stream)
++
++        return self._async_worker.submit(_worker_job)
+ 
+     def lookup(
+         self, indices: torch.Tensor, out: torch.Tensor, background: bool = False
+@@ -1269,6 +2212,12 @@ class ParallelEngramEmbedding(nn.Module):
+         rows = indices.shape[0] * self.part_n_hash_cols
+         if not rows:
+             return
++        if self.local_valid_heads == 0 or self.part_num_embeddings == 0:
++            out.zero_()
++            return
++        if out.dtype == torch.bfloat16 and self.should_use_cpu_prefetch(indices.shape[0]):
++            self._cpu_lookup_sync(indices, out)
++            return
+         weight, scales = self._storage()
+         ids_stride_t, ids_stride_h = indices.stride()
+         sort_min_rows, _ = _engram_lookup_thresholds(indices.device)
+@@ -1289,17 +2238,28 @@ class ParallelEngramEmbedding(nn.Module):
+             dst = dst.int()
+         # The table dwarfs TLB reach, so a persistent grid near the SM count
+         # beats one program per row; halve it to leave SMs for the main stream.
+-        max_grid = self._num_sms // 2 if background else self._num_sms
++        if background:
++            pref_sms = _engram_prefetch_sms()
++            max_grid = (
++                min(self._num_sms, pref_sms)
++                if pref_sms > 0
++                else max(1, self._num_sms // 2)
++            )
++        else:
++            max_grid = self._num_sms
+         # Host reads are latency bound: once the rows fill the grid with
+         # 128-row tiles, each program keeps 8x the reads in flight.
+         block_r = 128 if rows >= 128 * max_grid else 16
+         packed = out.dtype == torch.uint8
++        w_stride_r = 0 if self.peer_rows else weight.stride(0) * weight.element_size()
++        s_stride_r = 0 if self.peer_rows else scales.stride(0) * scales.element_size()
+         # Copy packed rows 8 bytes per load where their values, scales and
+         # output rows are 8-byte aligned.
+         wide = (
+             packed
+             and self.dim // self.block_size % 8 == 0
+             and (out.stride(0) | out.data_ptr()) % 8 == 0
++            and (self.peer_rows or (w_stride_r | s_stride_r) % 8 == 0)
+         )
+         grid = min(triton.cdiv(rows, block_r), max_grid)
+         software_fp8 = (
+@@ -1331,6 +2291,8 @@ class ParallelEngramEmbedding(nn.Module):
+             PEER_ROWS=self.peer_rows,
+             PACKED_FP4=self.packed_fp4,
+             SOFTWARE_FP8=software_fp8,
++            W_STRIDE_R=w_stride_r,
++            S_STRIDE_R=s_stride_r,
+             WORD=tl.uint64 if wide else tl.uint8,
+             num_warps=8 if block_r == 128 else 4,
+         )
+@@ -1446,6 +2408,147 @@ def _fused_engram_post_wkv_kernel(
+     )
+ 
+ 
++@triton.jit(do_not_specialize=["num_kv_tokens"])
++def _engram_partial_dot_kernel(
++    hidden_states,
++    kv_shard,
++    q_weight,
++    k_weight,
++    stats,
++    num_kv_tokens,
++    hidden_stride_t,
++    hidden_stride_h,
++    hidden_stride_d,
++    kv_stride_t,
++    kv_stride_d,
++    q_stride_h,
++    q_stride_d,
++    k_stride_h,
++    k_stride_d,
++    TP_RANK: tl.constexpr,
++    C_PART: tl.constexpr,
++    DIM: tl.constexpr,
++    HC_MULT: tl.constexpr,
++    BLOCK_SIZE: tl.constexpr,
++):
++    program_idx = tl.program_id(0)
++    token_idx = (program_idx // HC_MULT).to(tl.int64)
++    hc_idx = program_idx % HC_MULT
++    g_lo = TP_RANK * C_PART
++    g_hi = g_lo + C_PART
++    k_lo = hc_idx * DIM
++    k_hi = k_lo + DIM
++    ov_lo = tl.maximum(g_lo, k_lo)
++    ov_hi = tl.minimum(g_hi, k_hi)
++    ov_len = tl.maximum(ov_hi - ov_lo, 0)
++    offs = tl.arange(0, BLOCK_SIZE)
++    valid = (offs < ov_len) & (token_idx < num_kv_tokens)
++    d_idx = (ov_lo - k_lo) + offs
++    kv_idx = (ov_lo - g_lo) + offs
++
++    hidden = tl.load(
++        hidden_states
++        + token_idx * hidden_stride_t
++        + hc_idx * hidden_stride_h
++        + d_idx * hidden_stride_d,
++        mask=valid,
++        other=0.0,
++    ).to(tl.float32)
++    key = tl.load(
++        kv_shard + token_idx * kv_stride_t + kv_idx * kv_stride_d,
++        mask=valid,
++        other=0.0,
++    ).to(tl.float32)
++    q = tl.load(
++        q_weight + hc_idx * q_stride_h + d_idx * q_stride_d,
++        mask=valid,
++        other=0.0,
++    ).to(tl.float32)
++    k = tl.load(
++        k_weight + hc_idx * k_stride_h + d_idx * k_stride_d,
++        mask=valid,
++        other=0.0,
++    ).to(tl.float32)
++
++    ksq = tl.sum(key * key, axis=0)
++    dot = tl.sum(hidden * q * k * key, axis=0)
++    base = (token_idx * HC_MULT + hc_idx) * 2
++    tl.store(stats + base, ksq)
++    tl.store(stats + base + 1, dot)
++
++
++@triton.jit(do_not_specialize=["num_kv_tokens"])
++def _engram_apply_gate_v_kernel(
++    hidden_states,
++    v_buf,
++    stats,
++    token_mask,
++    output,
++    num_kv_tokens,
++    hidden_stride_t,
++    hidden_stride_h,
++    hidden_stride_d,
++    v_stride_t,
++    v_stride_d,
++    mask_stride,
++    output_stride_t,
++    output_stride_h,
++    output_stride_d,
++    eps,
++    clamp_value,
++    DIM: tl.constexpr,
++    HC_MULT: tl.constexpr,
++    BLOCK_SIZE: tl.constexpr,
++    HAS_MASK: tl.constexpr,
++):
++    program_idx = tl.program_id(0)
++    token_idx = (program_idx // HC_MULT).to(tl.int64)
++    hc_idx = program_idx % HC_MULT
++    source_valid = token_idx < num_kv_tokens
++
++    dim_offsets = tl.arange(0, BLOCK_SIZE)
++    dim_valid = dim_offsets < DIM
++    hidden = tl.load(
++        hidden_states
++        + token_idx * hidden_stride_t
++        + hc_idx * hidden_stride_h
++        + dim_offsets * hidden_stride_d,
++        mask=dim_valid,
++        other=0.0,
++    ).to(tl.float32)
++    base = (token_idx * HC_MULT + hc_idx) * 2
++    ksq = tl.load(stats + base)
++    dot = tl.load(stats + base + 1)
++
++    hidden_rms = tl.rsqrt(tl.sum(hidden * hidden, axis=0) / DIM + eps)
++    key_rms = tl.rsqrt(ksq / DIM + eps)
++    dot *= hidden_rms * key_rms * tl.rsqrt(DIM * 1.0)
++    gate_input = tl.sqrt(tl.maximum(tl.abs(dot), clamp_value))
++    gate_input = tl.where(dot < 0.0, -gate_input, gate_input)
++    gate = tl.sigmoid(gate_input)
++    if HAS_MASK:
++        active = tl.load(
++            token_mask + token_idx * mask_stride,
++            mask=source_valid,
++            other=0,
++        )
++        gate = tl.where(active, gate, 0.0)
++
++    value = tl.load(
++        v_buf + token_idx * v_stride_t + dim_offsets * v_stride_d,
++        mask=source_valid & dim_valid,
++        other=0.0,
++    ).to(tl.float32)
++    tl.store(
++        output
++        + token_idx * output_stride_t
++        + hc_idx * output_stride_h
++        + dim_offsets * output_stride_d,
++        hidden + gate * value,
++        mask=dim_valid,
++    )
++
++
+ @triton.jit(do_not_specialize=["num_tokens", "token_start", "num_elements"])
+ def _engram_select_rows_kernel(
+     gathered,
+@@ -1500,8 +2603,8 @@ def _gather_engram_rows(staged: torch.Tensor, num_tokens: int) -> torch.Tensor:
+     assert dp_group is not None
+     slot, remainder = divmod(staged.shape[0], dp_group.world_size)
+     assert remainder == 0 and 0 <= num_tokens <= slot
+-    gathered = dp_group.all_gather(staged, dim=0)
+     local_heads, dim = staged.shape[1:]
++    gathered = dp_group.all_gather(staged, dim=0)
+     rows = staged.new_empty((num_tokens, dp_group.world_size * local_heads, dim))
+     _engram_select_rows(
+         gathered,
+@@ -1694,6 +2797,7 @@ class Engram(nn.Module):
+     _prefetch_stream: torch.cuda.Stream | None = None
+     _prefetch_done: torch.cuda.Event | None = None
+     _batch: EngramBatch | None = None
++    _pending_cpu_task: _AsyncPrefetchTask | None = None
+     # A model's own TP all-gather of a 2-D tensor's last dimension for the
+     # TP-sharded heads and wkv output (set_column_gather); None uses the TP
+     # group's.
+@@ -1784,7 +2888,9 @@ class Engram(nn.Module):
+             return
+         if self._prefetch_stream is None:
+             self._prefetch_stream = torch.cuda.Stream(device=self.staged_rows.device)
++        self._prefetch_start = torch.cuda.Event()
+         self._prefetch_done = torch.cuda.Event()
++        self._pending_cpu_task: _AsyncPrefetchTask | None = None
+ 
+     def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:
+         """Look up, or prefetch from host memory, rows before the decoder layers
+@@ -1801,20 +2907,42 @@ class Engram(nn.Module):
+         # Eager boundaries let the lookup span piecewise graph segments, and
+         # decide per replay (on the replay stream) whether it runs inline.
+         num_tokens = hash_ids.shape[0]
+-        # All DP ranks must agree, or EP collectives wait on the slowest one.
++        # Keep the same prefetch schedule across ranks.
+         if is_forward_context_available() and (dp := get_forward_context().dp_metadata):
+             num_tokens = int(dp.num_tokens_across_dp_cpu.max())
+         current = stream = torch.cuda.current_stream()
++        self._pending_cpu_task = None
++        if self.embed_tokens.should_use_cpu_prefetch(hash_ids.shape[0]):
++            assert (
++                self._prefetch_stream is not None
++                and self._prefetch_start is not None
++                and self._prefetch_done is not None
++            )
++            self._prefetch_start.record(current)
++            self._pending_cpu_task = self.embed_tokens.submit_cpu_prefetch(
++                hash_ids,
++                rows,
++                self._prefetch_stream,
++                self._prefetch_start,
++                self._prefetch_done,
++            )
++            return
+         # Big lookups stall persistent main-stream kernels anyway: run them inline.
++        # Also run inline during BreakableCUDAGraph capture eager-breaks so no
++        # side-stream ops stay in flight when the next segment begins capture.
+         _, inline_min_tokens = _engram_lookup_thresholds(hash_ids.device)
+-        if inline_min_tokens is not None and num_tokens >= inline_min_tokens:
++        if (
++            (inline_min_tokens is not None and num_tokens >= inline_min_tokens)
++            or (_is_graph_capture_active() and not torch.cuda.is_current_stream_capturing())
++        ):
+             self.embed_tokens.lookup(hash_ids, rows)
+         else:
+             stream = self._prefetch_stream
+             assert stream is not None
+             stream.wait_stream(current)
+             # Keep temporary hash storage alive until lookup finishes reading it.
+-            hash_ids.record_stream(stream)
++            if not torch.cuda.is_current_stream_capturing():
++                hash_ids.record_stream(stream)
+             with torch.cuda.stream(stream):
+                 self.embed_tokens.lookup(hash_ids, rows, background=True)
+         assert self._prefetch_done is not None
+@@ -1823,6 +2951,9 @@ class Engram(nn.Module):
+     @eager_break_during_capture
+     def _finish_prefetch(self, event: torch.cuda.Event) -> None:
+         # Wait for this layer's lookup only, not for later layers on the stream.
++        if self._pending_cpu_task is not None:
++            self._pending_cpu_task.wait()
++            self._pending_cpu_task = None
+         torch.cuda.current_stream().wait_event(event)
+ 
+     def _ready_rows(self, num_tokens: int) -> torch.Tensor:
+@@ -1856,8 +2987,8 @@ class Engram(nn.Module):
+         if self.use_sequence_parallel:
+             tp_size = self.embed_tokens.tp_size
+             num_tokens, local_heads, dim = rows.shape
+-            gathered = tensor_model_parallel_all_gather(rows, dim=0)
+             chunk = (num_tokens + tp_size - 1) // tp_size
++            gathered = tensor_model_parallel_all_gather(rows, dim=0)
+             out = rows.new_empty((chunk, self.embed_tokens.n_hash_cols, dim))
+             _engram_select_rows(
+                 gathered,
+@@ -1883,10 +3014,26 @@ class Engram(nn.Module):
+             kv = self.wkv(self._batch.wkv_input(self, hash_ids.shape[0]))
+         else:
+             kv = self.wkv(self.embed(hash_ids).flatten(-2))
+-        if self._gather_columns is not None:
+-            kv = self._gather_columns(kv)
+         num_kv_tokens = hash_ids.shape[0]
+         assert token_mask is None or token_mask.shape == (num_kv_tokens,)
++        if (
++            self._gather_columns is not None
++            and not self.use_sequence_parallel
++            and num_kv_tokens >= 160
++            and os.environ.get("VLLM_DSV41_ENGRAM_LOCAL_DOT", "1") == "1"
++        ):
++            tp_size = get_tensor_model_parallel_world_size()
++            c_part = kv.shape[1]
++            if (
++                tp_size > 1
++                and c_part * tp_size == (self.hc_mult + 1) * self.dim
++                and c_part >= self.dim
++            ):
++                return self._post_wkv_sharded(
++                    hidden_states, kv, token_mask, num_kv_tokens
++                )
++        if self._gather_columns is not None:
++            kv = self._gather_columns(kv)
+         if self.use_sequence_parallel:
+             tp_size = get_tensor_model_parallel_world_size()
+             tp_rank = get_tensor_model_parallel_rank()
+@@ -1899,6 +3046,120 @@ class Engram(nn.Module):
+ 
+         return self._post_wkv(hidden_states, kv, token_mask, num_kv_tokens)
+ 
++    def _post_wkv_sharded(
++        self,
++        hidden_states: torch.Tensor,
++        kv_shard: torch.Tensor,
++        token_mask: torch.Tensor | None,
++        num_kv_tokens: int,
++    ) -> torch.Tensor:
++        """Combine local FP32 key norms and dot products across TP ranks.
++
++        Reduction order can change rounding relative to the fused gather path.
++        V uses broadcast or a zero-filled all-reduce when the custom backend
++        supports the buffer but lacks broadcast (including TP4 M=160..192).
++        """
++        num_tokens, hc_mult, dim = hidden_states.shape
++        assert hc_mult == self.hc_mult and dim == self.dim
++        output = torch.empty_like(hidden_states)
++        if num_tokens == 0:
++            return output
++
++        tp_group = get_tp_group()
++        tp_size = tp_group.world_size
++        tp_rank = tp_group.rank_in_group
++        c_part = kv_shard.shape[1]
++        block_size = triton.next_power_of_2(dim)
++        num_warps = 8 if block_size >= 2048 else 4
++
++        stats = torch.empty(
++            (num_tokens, hc_mult * 2), dtype=torch.float32, device=hidden_states.device
++        )
++        _engram_partial_dot_kernel[(num_tokens * hc_mult,)](
++            hidden_states,
++            kv_shard,
++            self.q_weight,
++            self.k_weight,
++            stats,
++            num_kv_tokens,
++            hidden_states.stride(0),
++            hidden_states.stride(1),
++            hidden_states.stride(2),
++            kv_shard.stride(0),
++            kv_shard.stride(1),
++            self.q_weight.stride(0),
++            self.q_weight.stride(1),
++            self.k_weight.stride(0),
++            self.k_weight.stride(1),
++            TP_RANK=tp_rank,
++            C_PART=c_part,
++            DIM=dim,
++            HC_MULT=hc_mult,
++            BLOCK_SIZE=block_size,
++            num_warps=num_warps,
++        )
++        # P2P Lamport all-gather of tiny [M, 8] FP32 stats (32B/row) -> local sum
++        from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.columns import (
++            _gathers as _ampere_col_gathers,
++            all_gather_columns as _ampere_ag_cols,
++        )
++        if stats.shape[1] * stats.element_size() in _ampere_col_gathers:
++            stats = (
++                _ampere_ag_cols(stats)
++                .view(num_tokens, tp_size, hc_mult * 2)
++                .sum(dim=1)
++            )
++        else:
++            dist.all_reduce(stats, group=tp_group.device_group)
++
++        from vllm.models.deepseek_v41.nvidia.ops import mhc
++
++        _ampere_ar = getattr(mhc, "_ampere_all_reduce", None)
++        if tp_rank == tp_size - 1:
++            v_buf = kv_shard[:, c_part - dim : c_part].contiguous()
++        else:
++            v_buf = torch.empty(
++                (num_kv_tokens, dim), dtype=kv_shard.dtype, device=kv_shard.device
++            )
++        if _ampere_ar is not None and _ampere_ar.supports(v_buf):
++            if v_buf.shape[0] >= 16 and getattr(_ampere_ar, "ring_broadcast_kernel", None) is not None:
++                v_buf = _ampere_ar.broadcast(v_buf, tp_size - 1)
++            else:
++                if tp_rank != tp_size - 1:
++                    v_buf.zero_()
++                v_buf = _ampere_ar(v_buf)
++        else:
++            dist.broadcast(
++                v_buf, src=tp_group.ranks[tp_size - 1], group=tp_group.device_group
++            )
++
++        mask = token_mask if token_mask is not None else hidden_states
++        _engram_apply_gate_v_kernel[(num_tokens * hc_mult,)](
++            hidden_states,
++            v_buf,
++            stats,
++            mask,
++            output,
++            num_kv_tokens,
++            hidden_states.stride(0),
++            hidden_states.stride(1),
++            hidden_states.stride(2),
++            v_buf.stride(0),
++            v_buf.stride(1),
++            token_mask.stride(0) if token_mask is not None else 0,
++            output.stride(0),
++            output.stride(1),
++            output.stride(2),
++            self.eps,
++            self.clamp_value,
++            DIM=dim,
++            HC_MULT=hc_mult,
++            BLOCK_SIZE=block_size,
++            HAS_MASK=token_mask is not None,
++            num_warps=num_warps,
++        )
++        return output
++
+     def _post_wkv(
+         self,
+         hidden_states: torch.Tensor,
+diff --git a/vllm/models/deepseek_v41/common/engram_cpu_gather.cpp b/vllm/models/deepseek_v41/common/engram_cpu_gather.cpp
+new file mode 100644
+index 0000000..f55ef82
+--- /dev/null
++++ b/vllm/models/deepseek_v41/common/engram_cpu_gather.cpp
+@@ -0,0 +1,346 @@
++// SPDX-License-Identifier: Apache-2.0
++// Multi-threaded OpenMP + AVX2 CPU gather & FP8(E4M3FN) x UE8M0 -> BF16
++// dequantizer for DeepSeek-V4.1-Flash Engram host-memory tables.
++//
++// Produces 100% bitwise-identical uint16 BF16 outputs to the SM80 Triton
++// `_engram_lookup_kernel` across all 256 x 256 (FP8, UE8M0) byte pairs,
++// including NaNs (0x7FFF canonical BF16 NaN), signed zeros, subnormals,
++// overflows, and out-of-range / masked indices.
++
++#include <cstdint>
++#include <cstring>
++#include <omp.h>
++
++#if defined(__x86_64__) || defined(_M_X64)
++#include <immintrin.h>
++#include <xmmintrin.h>
++#endif
++
++namespace {
++
++static inline float bits_to_f32(uint32_t b) {
++    float f;
++    std::memcpy(&f, &b, sizeof(f));
++    return f;
++}
++
++static inline uint32_t f32_to_bits(float f) {
++    uint32_t b;
++    std::memcpy(&b, &f, sizeof(b));
++    return b;
++}
++
++alignas(64) static float g_e4m3_to_f32[256];
++
++__attribute__((constructor)) static void init_e4m3_lut() {
++    for (int u = 0; u < 256; ++u) {
++        uint32_t sign = (uint32_t(u & 0x80)) << 24;
++        uint32_t exp = (uint32_t(u) >> 3) & 0xFu;
++        uint32_t mant = uint32_t(u) & 0x7u;
++        uint32_t bits;
++        if (exp == 0xFu && mant == 0x7u) {
++            bits = 0x7FC00000u;
++        } else if (exp == 0u) {
++            if (mant == 0u) {
++                bits = sign;
++            } else {
++                float val = float(mant) * (1.0f / 512.0f);
++                bits = f32_to_bits(val) | sign;
++            }
++        } else {
++            bits = sign | ((exp + 120u) << 23) | (mant << 20);
++        }
++        g_e4m3_to_f32[u] = bits_to_f32(bits);
++    }
++}
++
++static inline uint16_t f32_to_bf16_sm80_bits(float f) {
++    uint32_t b = f32_to_bits(f);
++    if ((b & 0x7FFFFFFFu) > 0x7F800000u) {
++        // Match SM80 PTX cvt.rn.bf16.f32 canonical NaN payload (0x7FFF).
++        return 0x7FFFu;
++    }
++    uint32_t round_bias = 0x7FFFu + ((b >> 16) & 1u);
++    return static_cast<uint16_t>((b + round_bias) >> 16);
++}
++
++#if defined(__x86_64__) && defined(__GNUC__)
++__attribute__((target("avx2"))) static inline __m256 decode_e4m3_x8_avx2(__m128i bytes8) {
++    const __m256i u = _mm256_cvtepu8_epi32(bytes8);
++    const __m256i sign = _mm256_slli_epi32(
++        _mm256_and_si256(u, _mm256_set1_epi32(0x80)), 24);
++    const __m256i exp = _mm256_and_si256(
++        _mm256_srli_epi32(u, 3), _mm256_set1_epi32(0xF));
++    const __m256i mant = _mm256_and_si256(u, _mm256_set1_epi32(0x7));
++
++    // Normal: sign | ((exp + 120) << 23) | (mant << 20)
++    const __m256i norm_exp = _mm256_slli_epi32(
++        _mm256_add_epi32(exp, _mm256_set1_epi32(120)), 23);
++    const __m256i norm_mant = _mm256_slli_epi32(mant, 20);
++    const __m256i norm_bits = _mm256_or_si256(
++        sign, _mm256_or_si256(norm_exp, norm_mant));
++
++    // Subnormal / signed zero: (float(mant) * 2^-9) | sign
++    const __m256 sub_mag = _mm256_mul_ps(
++        _mm256_cvtepi32_ps(mant), _mm256_set1_ps(1.0f / 512.0f));
++    const __m256i sub_bits = _mm256_or_si256(
++        _mm256_castps_si256(sub_mag), sign);
++
++    const __m256i is_zero_exp = _mm256_cmpeq_epi32(exp, _mm256_setzero_si256());
++    __m256i res = _mm256_blendv_epi8(norm_bits, sub_bits, is_zero_exp);
++
++    // NaN: (u & 0x7F) == 0x7F -> 0x7FC00000
++    const __m256i u_abs = _mm256_and_si256(u, _mm256_set1_epi32(0x7F));
++    const __m256i is_nan = _mm256_cmpeq_epi32(u_abs, _mm256_set1_epi32(0x7F));
++    res = _mm256_blendv_epi8(res, _mm256_set1_epi32(0x7FC00000), is_nan);
++    return _mm256_castsi256_ps(res);
++}
++
++__attribute__((target("avx2"))) static inline __m256i f32x8_to_bf16_u32_sm80(__m256 v) {
++    const __m256i b = _mm256_castps_si256(v);
++    const __m256i abs_b = _mm256_and_si256(b, _mm256_set1_epi32(0x7FFFFFFF));
++    const __m256i is_nan = _mm256_cmpgt_epi32(
++        abs_b, _mm256_set1_epi32(0x7F800000));
++    const __m256i lsb = _mm256_and_si256(
++        _mm256_srli_epi32(b, 16), _mm256_set1_epi32(1));
++    const __m256i bias = _mm256_add_epi32(_mm256_set1_epi32(0x7FFF), lsb);
++    const __m256i rounded = _mm256_srli_epi32(_mm256_add_epi32(b, bias), 16);
++    return _mm256_blendv_epi8(rounded, _mm256_set1_epi32(0x7FFF), is_nan);
++}
++
++__attribute__((target("avx2"))) static inline void dequant_block32_avx2(
++    const uint8_t* w32,
++    uint8_t scale_u8,
++    uint16_t* out32
++) {
++    const __m256 vscale = _mm256_castsi256_ps(
++        _mm256_set1_epi32(static_cast<int32_t>(uint32_t(scale_u8) << 23)));
++
++    const __m128i w_lo16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w32));
++    const __m128i w_hi16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w32 + 16));
++
++    const __m256 f0 = _mm256_mul_ps(decode_e4m3_x8_avx2(w_lo16), vscale);
++    const __m256 f1 = _mm256_mul_ps(
++        decode_e4m3_x8_avx2(_mm_srli_si128(w_lo16, 8)), vscale);
++    const __m256i u0 = f32x8_to_bf16_u32_sm80(f0);
++    const __m256i u1 = f32x8_to_bf16_u32_sm80(f1);
++    const __m256i p01 = _mm256_permute4x64_epi64(
++        _mm256_packus_epi32(u0, u1), 0xD8);
++    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out32), p01);
++
++    const __m256 f2 = _mm256_mul_ps(decode_e4m3_x8_avx2(w_hi16), vscale);
++    const __m256 f3 = _mm256_mul_ps(
++        decode_e4m3_x8_avx2(_mm_srli_si128(w_hi16, 8)), vscale);
++    const __m256i u2 = f32x8_to_bf16_u32_sm80(f2);
++    const __m256i u3 = f32x8_to_bf16_u32_sm80(f3);
++    const __m256i p23 = _mm256_permute4x64_epi64(
++        _mm256_packus_epi32(u2, u3), 0xD8);
++    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out32 + 16), p23);
++}
++#endif
++
++}  // namespace
++
++extern "C" void engram_cpu_gather_bf16(
++    const uint8_t* __restrict__ weight,
++    int64_t w_stride,
++    const uint8_t* __restrict__ scales,
++    int64_t s_stride,
++    const int64_t* __restrict__ local_ids,
++    uint16_t* __restrict__ out_bf16,
++    int64_t vocab_start,
++    int64_t vocab_end,
++    int64_t num_tokens,
++    int64_t local_heads,
++    int64_t local_valid_heads,
++    int64_t dim,
++    int64_t quant_block,
++    int num_threads
++) {
++    if (!out_bf16) return;
++    if (!weight || !scales || !local_ids || num_tokens <= 0 || local_heads <= 0 || local_valid_heads < 0 ||
++        local_valid_heads > local_heads || dim <= 0 || quant_block <= 0 ||
++        dim % quant_block || w_stride < dim || s_stride < dim / quant_block ||
++        vocab_start < 0 || vocab_end < vocab_start ||
++        vocab_end - vocab_start > INT64_MAX / w_stride ||
++        vocab_end - vocab_start > INT64_MAX / s_stride ||
++        num_tokens > (INT64_MAX / 2 / dim) / local_heads) return;
++    const int64_t total_rows = num_tokens * local_heads;
++    if (num_threads <= 0) {
++        num_threads = omp_get_max_threads();
++    }
++    if (num_threads > omp_get_num_procs()) num_threads = omp_get_num_procs();
++    if (total_rows < 64) {
++        num_threads = 1;
++    } else if (total_rows < int64_t(num_threads) * 16) {
++        num_threads = static_cast<int>((total_rows + 15) / 16);
++        if (num_threads < 1) num_threads = 1;
++    }
++
++    constexpr int64_t PREFETCH_DIST = 8;
++
++    #pragma omp parallel num_threads(num_threads)
++    {
++#if defined(__x86_64__) || defined(_M_X64)
++        // Ensure IEEE-754 gradual underflow (FTZ=0, DAZ=0) so subnormal BF16
++        // products (e.g. 2^-133 -> 0x0001) match SM80 mul.f32 bit-for-bit even
++        // if the host process enabled flush-to-zero.
++        const unsigned int saved_mxcsr = _mm_getcsr();
++        const bool altered_mxcsr = (saved_mxcsr & 0x8040u) != 0u;
++        if (altered_mxcsr) {
++            _mm_setcsr(saved_mxcsr & ~0x8040u);
++        }
++#endif
++
++        // Gather + BF16 dequant in 64-row tiles; each thread handles one
++        // contiguous chunk of rows to maximize L2/L3 hit rate and avoid false
++        // sharing.
++        #pragma omp for schedule(static, 64)
++        for (int64_t row = 0; row < total_rows; ++row) {
++            // Issue software prefetches ahead to overlap Optane PMem / DRAM
++            // latency across per-core Line Fill Buffers (MLP).
++            const int64_t pf_row = row + PREFETCH_DIST;
++            if (pf_row < total_rows) {
++                const int64_t pf_lh = pf_row % local_heads;
++                if (pf_lh < local_valid_heads) {
++                    const int64_t pf_tok = pf_row / local_heads;
++                    const int64_t pf_idx =
++                        local_ids[pf_tok * local_valid_heads + pf_lh];
++                    if (pf_idx >= vocab_start && pf_idx < vocab_end) {
++                        const int64_t pf_local = pf_idx - vocab_start;
++                        const uint8_t* pf_w = weight + pf_local * w_stride;
++                        for (int64_t off = 0; off < dim; off += 64) {
++                            __builtin_prefetch(pf_w + off, 0, 1);
++                        }
++                        __builtin_prefetch(scales + pf_local * s_stride, 0, 1);
++                    }
++                }
++            }
++
++            uint16_t* row_out = out_bf16 + row * dim;
++            const int64_t lh = row % local_heads;
++            if (lh >= local_valid_heads) {
++                std::memset(row_out, 0, static_cast<size_t>(dim) * sizeof(uint16_t));
++                continue;
++            }
++            const int64_t tok = row / local_heads;
++            const int64_t idx = local_ids[tok * local_valid_heads + lh];
++            if (idx < vocab_start || idx >= vocab_end) {
++                std::memset(row_out, 0, static_cast<size_t>(dim) * sizeof(uint16_t));
++                continue;
++            }
++
++            const int64_t local = idx - vocab_start;
++            const uint8_t* w_row = weight + local * w_stride;
++            const uint8_t* s_row = scales + local * s_stride;
++
++#if defined(__x86_64__) && defined(__GNUC__)
++            if (__builtin_cpu_supports("avx2") && quant_block == 32 && (dim & 31) == 0) {
++                const int64_t n_blocks = dim >> 5;
++                for (int64_t b = 0; b < n_blocks; ++b) {
++                    dequant_block32_avx2(
++                        w_row + (b << 5),
++                        s_row[b],
++                        row_out + (b << 5));
++                }
++            } else
++#endif
++            {
++                for (int64_t c = 0; c < dim; ++c) {
++                    const uint8_t sb = s_row[c / quant_block];
++                    const float sf = bits_to_f32(uint32_t(sb) << 23);
++                    const float wf = g_e4m3_to_f32[w_row[c]];
++                    row_out[c] = f32_to_bf16_sm80_bits(wf * sf);
++                }
++            }
++        }
++
++#if defined(__x86_64__) || defined(_M_X64)
++        if (altered_mxcsr) {
++            _mm_setcsr(saved_mxcsr);
++        }
++#endif
++    }
++}
++
++extern "C" void engram_cpu_gather_fp8(
++    const uint8_t* __restrict__ weight,
++    int64_t w_stride,
++    const uint8_t* __restrict__ scales,
++    int64_t s_stride,
++    const int64_t* __restrict__ local_ids,
++    uint8_t* __restrict__ out_fp8,
++    uint8_t* __restrict__ out_scales,
++    int64_t vocab_start,
++    int64_t vocab_end,
++    int64_t num_tokens,
++    int64_t local_heads,
++    int64_t local_valid_heads,
++    int64_t dim,
++    int64_t quant_block,
++    int num_threads
++) {
++    if (!out_fp8 || !out_scales) return;
++    if (!weight || !scales || !local_ids || num_tokens <= 0 || local_heads <= 0 || local_valid_heads < 0 ||
++        local_valid_heads > local_heads || dim <= 0 || quant_block <= 0 ||
++        dim % quant_block || w_stride < dim || s_stride < dim / quant_block ||
++        vocab_start < 0 || vocab_end < vocab_start ||
++        vocab_end - vocab_start > INT64_MAX / w_stride ||
++        vocab_end - vocab_start > INT64_MAX / s_stride ||
++        num_tokens > (INT64_MAX / 2 / dim) / local_heads) return;
++    const int64_t total_rows = num_tokens * local_heads;
++    const int64_t s_cols = dim / quant_block;
++    if (num_threads <= 0) {
++        num_threads = omp_get_max_threads();
++    }
++    if (num_threads > omp_get_num_procs()) num_threads = omp_get_num_procs();
++    if (total_rows < 64) {
++        num_threads = 1;
++    } else if (total_rows < int64_t(num_threads) * 16) {
++        num_threads = static_cast<int>((total_rows + 15) / 16);
++        if (num_threads < 1) num_threads = 1;
++    }
++
++    constexpr int64_t PREFETCH_DIST = 8;
++
++    #pragma omp parallel for schedule(static, 64) num_threads(num_threads)
++    for (int64_t row = 0; row < total_rows; ++row) {
++        const int64_t pf_row = row + PREFETCH_DIST;
++        if (pf_row < total_rows) {
++            const int64_t pf_lh = pf_row % local_heads;
++            if (pf_lh < local_valid_heads) {
++                const int64_t pf_tok = pf_row / local_heads;
++                const int64_t pf_idx =
++                    local_ids[pf_tok * local_valid_heads + pf_lh];
++                if (pf_idx >= vocab_start && pf_idx < vocab_end) {
++                    const int64_t pf_local = pf_idx - vocab_start;
++                    const uint8_t* pf_w = weight + pf_local * w_stride;
++                    for (int64_t off = 0; off < dim; off += 64) {
++                        __builtin_prefetch(pf_w + off, 0, 1);
++                    }
++                    __builtin_prefetch(scales + pf_local * s_stride, 0, 1);
++                }
++            }
++        }
++
++        uint8_t* dst_w = out_fp8 + row * dim;
++        uint8_t* dst_s = out_scales + row * s_cols;
++        const int64_t lh = row % local_heads;
++        if (lh >= local_valid_heads) {
++            std::memset(dst_w, 0, static_cast<size_t>(dim));
++            std::memset(dst_s, 0, static_cast<size_t>(s_cols));
++            continue;
++        }
++        const int64_t tok = row / local_heads;
++        const int64_t idx = local_ids[tok * local_valid_heads + lh];
++        if (idx < vocab_start || idx >= vocab_end) {
++            std::memset(dst_w, 0, static_cast<size_t>(dim));
++            std::memset(dst_s, 0, static_cast<size_t>(s_cols));
++            continue;
++        }
++
++        const int64_t local = idx - vocab_start;
++        std::memcpy(dst_w, weight + local * w_stride, static_cast<size_t>(dim));
++        std::memcpy(dst_s, scales + local * s_stride, static_cast<size_t>(s_cols));
++    }
++}
+diff --git a/vllm/v1/attention/ops/dsv41_thin_woa.py b/vllm/v1/attention/ops/dsv41_thin_woa.py
+new file mode 100644
+index 0000000..0534788
+--- /dev/null
++++ b/vllm/v1/attention/ops/dsv41_thin_woa.py
+@@ -0,0 +1,914 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""SM80 grouped thin GEMM for DeepSeek-V4.1 wo_a (BF16 and register-dequant MXFP8).
++The native split-K path caches per-stream scratch. Warm before capture.
++"""
++
++import weakref
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def wo_kernel(
++    X,
++    W,
++    Y,
++    M: tl.constexpr,
++    G: tl.constexpr,
++    N: tl.constexpr,
++    K: tl.constexpr,
++    SX: tl.constexpr,
++    SG: tl.constexpr,
++    BM: tl.constexpr,
++    BN: tl.constexpr,
++    BK: tl.constexpr,
++):
++    n = tl.program_id(0) * BN + tl.arange(0, BN)
++    g = tl.program_id(1)
++    m = tl.arange(0, BM)
++    k = tl.arange(0, BK)
++    acc = tl.zeros((BM, BN), tl.float32)
++    for i in range(tl.cdiv(K, BK)):
++        kk = i * BK + k
++        a = tl.load(
++            X + m[:, None] * SX + g * SG + kk[None, :],
++            (m[:, None] < M) & (kk[None, :] < K),
++            0,
++        )
++        b = tl.load(
++            W + g * N * K + n[None, :] * K + kk[:, None],
++            (n[None, :] < N) & (kk[:, None] < K),
++            0,
++        )
++        # Short independent dot then FP32 add (not long-chain MMA).
++        tmp = tl.dot(a, b)
++        # Explicit asm blocks Triton's combine-dot-add pass, which otherwise
++        # folds even `acc + dot(a,b)` into a long MMA accumulator chain.
++        acc = tl.inline_asm_elementwise(
++            "add.rn.f32 $0, $1, $2;",
++            constraints="=f,f,f",
++            args=[acc, tmp],
++            dtype=tl.float32,
++            is_pure=True,
++            pack=1,
++        )
++    tl.store(
++        Y + (m[:, None] * G + g) * N + n[None, :],
++        acc,
++        (m[:, None] < M) & (n[None, :] < N),
++    )
++
++
++def wo(x, w, bn=32, bk=128, warps=4, stages=4, out=None):
++    m, g, k = x.shape
++    n = w.shape[1]
++    if out is None:
++        out = torch.empty((m, g, n), device=x.device, dtype=x.dtype)
++    return wo_launch(x, w, out, bn, bk, warps, stages)
++
++
++def wo_launch(x, w, out, bn, bk, warps, stages):
++    m, g, k = x.shape
++    n = w.shape[1]
++    wo_kernel[(triton.cdiv(n, bn), g)](
++        x,
++        w,
++        out,
++        m,
++        g,
++        n,
++        k,
++        x.stride(0),
++        x.stride(1),
++        max(16, triton.next_power_of_2(m)),
++        bn,
++        bk,
++        num_warps=warps,
++        num_stages=stages,
++        enable_fp_fusion=False,
++    )
++    return out
++
++
++# No persistent allocation or cross-stream scratch; graph-private outputs only.
++# An unwarmed specialization falls back during capture rather than JIT there.
++_READY: set = set()
++# Per-G (bn, bk, warps, stages, max_m) tuned on sm_80 CMP 170HX for TP=8/4/2/1.
++_WOA_CFGS = {
++    1: (32, 256, 4, 3, 48),
++    2: (32, 256, 4, 3, 48),
++    4: (64, 256, 4, 3, 32),
++    8: (128, 128, 4, 3, 48),
++    16: (128, 128, 4, 3, 48),
++}
++
++
++def thin_woa(x, w):
++    if not (
++        x.is_cuda
++        and x.dtype == w.dtype == torch.bfloat16
++        and x.ndim == w.ndim == 3
++        and x.shape[1] in _WOA_CFGS
++        and x.shape[2] == 4096
++        and w.shape == (x.shape[1], 1024, 4096)
++        and x.stride(-1) == 1
++        and w.is_contiguous()
++        and x.device == w.device
++        and torch.cuda.get_device_capability(x.device) == (8, 0)
++    ):
++        return torch.einsum("tgd,grd->tgr", x, w)
++    bn, bk, warps, stages, max_m = _WOA_CFGS[x.shape[1]]
++    if not (1 <= x.shape[0] <= max_m):
++        return torch.einsum("tgd,grd->tgr", x, w)
++    key = (x.device.index, x.shape[0], x.shape[1], x.stride(0), x.stride(1))
++    if key not in _READY and torch.cuda.is_current_stream_capturing():
++        return torch.einsum("tgd,grd->tgr", x, w)
++    out = wo(x, w, bn, bk, warps, stages)
++    _READY.add(key)
++    return out
++
++
++_FP8_LUT_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
++_READY_FP8: set = set()
++
++
++def _get_fp8_bf16_lut(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
++    idx = device.index or 0
++    luts = _FP8_LUT_CACHE.get(idx)
++    if luts is None:
++        raw = torch.arange(256, dtype=torch.uint8, device=device)
++        fp8 = raw.view(torch.float8_e4m3fn)
++        f32 = fp8.to(torch.float32)
++        v_lut = torch.where(torch.isnan(f32), torch.zeros_like(f32), f32).contiguous()
++        s_lut = torch.exp2(
++            torch.arange(256, dtype=torch.float32, device=device) - 127.0
++        ).contiguous()
++        s_lut[255] = float("nan")
++        luts = (v_lut, s_lut)
++        _FP8_LUT_CACHE[idx] = luts
++    return luts
++
++
++@triton.jit
++def wo_mxfp8_kernel(
++    X,
++    W_u8,
++    S_u8,
++    V_LUT_f32,
++    S_LUT_f32,
++    Y,
++    M,
++    G: tl.constexpr,
++    N: tl.constexpr,
++    K: tl.constexpr,
++    SX,
++    SG,
++    BM: tl.constexpr,
++    BN: tl.constexpr,
++    BK: tl.constexpr,
++):
++    n = tl.program_id(0) * BN + tl.arange(0, BN)
++    g = tl.program_id(1)
++    m = tl.arange(0, BM)
++    k = tl.arange(0, BK)
++    KS: tl.constexpr = K // 32
++    acc = tl.zeros((BM, BN), tl.float32)
++    for i in range(tl.cdiv(K, BK)):
++        kk = i * BK + k
++        a = tl.load(
++            X + m[:, None] * SX + g * SG + kk[None, :],
++            (m[:, None] < M) & (kk[None, :] < K),
++            0,
++        )
++        w_byte = tl.load(
++            W_u8 + g * N * K + n[None, :] * K + kk[:, None],
++            (n[None, :] < N) & (kk[:, None] < K),
++            0,
++        ).to(tl.int32)
++        w_val = tl.load(V_LUT_f32 + w_byte)
++        s_byte = tl.load(
++            S_u8 + g * N * KS + n[None, :] * KS + (kk[:, None] // 32),
++            (n[None, :] < N) & (kk[:, None] < K),
++            127,
++        ).to(tl.int32)
++        scale_f32 = tl.load(S_LUT_f32 + s_byte)
++        prod_f32 = tl.inline_asm_elementwise(
++            "mul.rn.f32 $0, $1, $2;",
++            constraints="=f,f,f",
++            args=[w_val, scale_f32],
++            dtype=tl.float32,
++            is_pure=True,
++            pack=1,
++        )
++        b = tl.inline_asm_elementwise(
++            "cvt.rn.bf16.f32 $0, $1;",
++            constraints="=h,f",
++            args=[prod_f32],
++            dtype=tl.bfloat16,
++            is_pure=True,
++            pack=1,
++        )
++        tmp = tl.dot(a, b)
++        acc = tl.inline_asm_elementwise(
++            "add.rn.f32 $0, $1, $2;",
++            constraints="=f,f,f",
++            args=[acc, tmp],
++            dtype=tl.float32,
++            is_pure=True,
++            pack=1,
++        )
++    tl.store(
++        Y + (m[:, None] * G + g) * N + n[None, :],
++        acc,
++        (m[:, None] < M) & (n[None, :] < N),
++    )
++
++
++_WARMED_DEVS: set[tuple[int | None, int]] = set()
++_CPP_WOA_SCRATCH: dict[tuple[int | None, int], tuple[torch.Tensor, torch.Tensor]] = {}
++_CPP_WOA_CAPTURE: dict[int | None, tuple[torch.Tensor, torch.Tensor]] = {}
++_WOA_MARLIN_SENT: dict[tuple[int | None, int], torch.Tensor] = {}
++_WOA_MARLIN_CAPTURE: dict[int | None, torch.Tensor] = {}
++
++
++def _alloc_woa_marlin_sent(device: torch.device, stream: torch.cuda.Stream, g: int) -> torch.Tensor:
++    key = (device.index, stream.cuda_stream)
++    need = max(g, 2) * 16 * 2 * 32 * 64
++    buf = _WOA_MARLIN_SENT.get(key)
++    if buf is None or buf.numel() < need:
++        with torch.cuda.stream(stream):
++            buf = torch.empty(need, dtype=torch.float32, device=device)
++            buf.view(torch.int32).fill_(-1)
++        _WOA_MARLIN_SENT[key] = buf
++    return buf
++
++
++def _get_woa_marlin_sent(device: torch.device, g: int) -> torch.Tensor | None:
++    stream = torch.cuda.current_stream(device)
++    buf = _WOA_MARLIN_SENT.get((device.index, stream.cuda_stream))
++    if buf is not None:
++        return buf
++    if torch.cuda.is_current_stream_capturing():
++        return _WOA_MARLIN_CAPTURE.get(device.index)
++    return _alloc_woa_marlin_sent(device, stream, g)
++
++
++def prepare_woa_mxfp8_marlin(wo_a_layer, n_local_groups: int) -> bool:
++    """Repack wo_a MXFP8 weight/scale in-place to per-group Marlin-8bit (0 extra HBM)."""
++    import os
++
++    if os.environ.get("VLLM_DSV41_WOA_MARLIN", "0") != "1":
++        return False
++    w = wo_a_layer.weight
++    s = getattr(wo_a_layer, "weight_scale", None)
++    if not (
++        isinstance(w, torch.Tensor)
++        and isinstance(s, torch.Tensor)
++        and w.is_cuda
++        and w.device == s.device
++        and w.element_size() == s.element_size() == 1
++        and w.is_contiguous()
++        and s.is_contiguous()
++        and w.numel() == n_local_groups * 1024 * 4096
++        and s.numel() == n_local_groups * 1024 * 128
++        and torch.cuda.get_device_capability(w.device) == (8, 0)
++    ):
++        return False
++    su = s.view(torch.uint8)
++    if not bool(((su >= 1) & (su <= 134)).all().item()):
++        return False
++    from vllm.model_executor.layers.fused_moe.dsv4_mxfp4_decode import _ops_r2
++
++    r2 = _ops_r2()
++    if r2 is None or not hasattr(r2, "woa_marlin_ksplit") or not hasattr(r2, "dequant_marlin_mxfp8"):
++        return False
++
++    from vllm import _custom_ops as ops
++    from vllm.model_executor.layers.quantization.utils.marlin_utils import (
++        marlin_permute_scales,
++    )
++    from vllm.model_executor.layers.quantization.utils.marlin_utils_fp8 import (
++        mxfp8_marlin_process_scales,
++        pack_fp8_to_int32,
++    )
++    from vllm.model_executor.utils import replace_parameter
++
++    param_dtype = torch.get_default_dtype()
++    w2d = w.data.view(n_local_groups, 1024, 4096)
++    s2d = su.view(n_local_groups, 1024, 128)
++    mw_list = []
++    ms_list = []
++    for gi in range(n_local_groups):
++        qw = pack_fp8_to_int32(w2d[gi].contiguous(), size_k_first=False).T.contiguous()
++        mw = ops.gptq_marlin_repack(b_q_weight=qw, size_k=4096, size_n=1024, num_bits=8)
++        mw_list.append(mw)
++        sg = s2d[gi].contiguous().view(torch.float8_e8m0fnu).to(param_dtype).T.contiguous()
++        ms = mxfp8_marlin_process_scales(
++            marlin_permute_scales(s=sg, size_k=4096, size_n=1024, group_size=32)
++        )
++        ms_list.append(ms)
++    mw_all = torch.stack(mw_list, dim=0).contiguous()
++    ms_all = torch.stack(ms_list, dim=0).contiguous()
++    replace_parameter(wo_a_layer, "weight", mw_all)
++    replace_parameter(wo_a_layer, "weight_scale", ms_all)
++    wo_a_layer._woa_marlin = True
++    dev = mw_all.device
++    cur = torch.cuda.current_stream(dev)
++    _alloc_woa_marlin_sent(dev, cur, n_local_groups)
++    if dev.index not in _WOA_MARLIN_CAPTURE:
++        buf = torch.empty(max(n_local_groups, 2) * 16 * 2 * 32 * 64, dtype=torch.float32, device=dev)
++        buf.view(torch.int32).fill_(-1)
++        _WOA_MARLIN_CAPTURE[dev.index] = buf
++    try:
++        from vllm.utils.torch_utils import aux_stream
++
++        aux = aux_stream()
++        if aux is not None and aux.device == dev:
++            _alloc_woa_marlin_sent(dev, aux, n_local_groups)
++    except Exception:
++        pass
++    return True
++
++
++def thin_woa_marlin(
++    x: torch.Tensor, w_marlin: torch.Tensor, s_marlin: torch.Tensor
++) -> torch.Tensor:
++    m, g, k = x.shape
++    if m == 0:
++        return torch.empty((0, g, 1024), device=x.device, dtype=x.dtype)
++    from vllm.model_executor.layers.fused_moe.dsv4_mxfp4_decode import _ops_r2
++
++    r2 = _ops_r2()
++    assert r2 is not None
++    if (
++        1 <= m <= 384
++        and k == 4096
++        and x.dtype == torch.bfloat16
++        and x.stride(2) == 1
++        and x.stride(0) % 8 == 0
++        and x.stride(1) % 8 == 0
++        and x.data_ptr() % 16 == 0
++    ):
++        part = _get_woa_marlin_sent(x.device, g)
++        if part is not None:
++            out = torch.empty((m, g, 1024), device=x.device, dtype=x.dtype)
++            # Wave 48: On G=4 (TP=2), default TB=6 (48 tok/CTA) spills past 252 resident CTAs
++            # at M=160..192 (256 CTAs = 4.88ms vs TB=8 cfg=80 192 CTAs = 1.84ms, -3.04ms/step!).
++            if (
++                g == 4
++                and (145 <= m <= 192 or m >= 352)
++                and hasattr(r2, "woa_marlin_ksplit_cfg")
++            ):
++                r2.woa_marlin_ksplit_cfg(
++                    x, w_marlin, s_marlin.view(torch.uint8), part, out, 80
++                )
++            else:
++                r2.woa_marlin_ksplit(
++                    x, w_marlin, s_marlin.view(torch.uint8), part, out
++                )
++            return out
++    from vllm.model_executor.layers.quantization.utils.marlin_utils_fp8 import (
++        get_dequant_mxfp8_scratch,
++    )
++
++    w_bf16_2d, cached = get_dequant_mxfp8_scratch(
++        x.device, g * 1024, 4096, w_marlin, s_marlin
++    )
++    if not cached:
++        for gi in range(g):
++            r2.dequant_marlin_mxfp8(
++                w_marlin[gi],
++                s_marlin[gi],
++                w_bf16_2d[gi * 1024 : (gi + 1) * 1024],
++                1024,
++                4096,
++            )
++    return torch.einsum("tgd,grd->tgr", x, w_bf16_2d.view(g, 1024, 4096)).to(x.dtype)
++
++
++def _alloc_cpp_woa_scratch(
++    device: torch.device, stream: torch.cuda.Stream, g: int
++) -> tuple[torch.Tensor, torch.Tensor]:
++    key = (device.index, stream.cuda_stream)
++    buf = _CPP_WOA_SCRATCH.get(key)
++    need_part = 256 * max(g, 2) * 1024
++    need_cnt = 16 * max(g, 2) * 16
++    if buf is None or buf[0].numel() < need_part or buf[1].numel() < need_cnt:
++        with torch.cuda.stream(stream):
++            part = torch.empty(need_part, dtype=torch.float32, device=device)
++            cnt = torch.zeros(need_cnt, dtype=torch.int32, device=device)
++        buf = _CPP_WOA_SCRATCH[key] = (part, cnt)
++    return buf
++
++
++def _get_cpp_woa_scratch(
++    device: torch.device, g: int
++) -> tuple[torch.Tensor, torch.Tensor] | None:
++    stream = torch.cuda.current_stream(device)
++    buf = _CPP_WOA_SCRATCH.get((device.index, stream.cuda_stream))
++    if buf is not None:
++        return buf
++    if torch.cuda.is_current_stream_capturing():
++        return _CPP_WOA_CAPTURE.get(device.index)
++    return _alloc_cpp_woa_scratch(device, stream, g)
++
++
++def _cpp_woa_split(m: int) -> int:
++    if m <= 6:
++        return 16
++    if m <= 32:
++        return 8
++    if m <= 64:
++        return 4
++    return 2
++
++
++def _try_launch_wo_mxfp8_cpp(
++    x: torch.Tensor, w_u8: torch.Tensor, s_u8: torch.Tensor, bf16_mul: bool
++) -> torch.Tensor | None:
++    import os
++
++    if os.environ.get("VLLM_DSV41_WOA_CPP", "1") != "1":
++        return None
++    m, g, _ = x.shape
++    if not (
++        1 <= m <= 128
++        and x.stride(0) % 8 == 0
++        and x.stride(1) % 8 == 0
++        and x.data_ptr() % 16 == 0
++        and w_u8.data_ptr() % 16 == s_u8.data_ptr() % 16 == 0
++    ):
++        return None
++    from vllm.model_executor.layers.fused_moe.dsv4_mxfp4_decode import _ops_r2
++
++    r2 = _ops_r2()
++    if r2 is None or not hasattr(r2, "woa_mxfp8_splitk"):
++        return None
++    scr = _get_cpp_woa_scratch(x.device, g)
++    if scr is None:
++        return None
++    part, cnt = scr
++    sp = _cpp_woa_split(m)
++    if part.numel() < sp * m * g * 1024 or cnt.numel() < ((m + 15) >> 4) * g * 16:
++        return None
++    out = torch.empty((m, g, 1024), device=x.device, dtype=x.dtype)
++    r2.woa_mxfp8_splitk(x, w_u8, s_u8, bf16_mul, sp, part, cnt, out)
++    return out
++
++
++def warmup_thin_woa_mxfp8(device: torch.device, g: int) -> None:
++    if g not in _WOA_CFGS:
++        return
++    wkey = (device.index, g)
++    if wkey in _WARMED_DEVS:
++        return
++    cur = torch.cuda.current_stream(device)
++    _alloc_cpp_woa_scratch(device, cur, g)
++    if device.index not in _CPP_WOA_CAPTURE:
++        _CPP_WOA_CAPTURE[device.index] = (
++            torch.empty(256 * max(g, 2) * 1024, dtype=torch.float32, device=device),
++            torch.zeros(16 * max(g, 2) * 16, dtype=torch.int32, device=device),
++        )
++    try:
++        from vllm.utils.torch_utils import aux_stream
++
++        aux = aux_stream()
++        if aux is not None and aux.device == device:
++            _alloc_cpp_woa_scratch(device, aux, g)
++    except Exception:
++        pass
++    w_u8 = torch.zeros((g * 1024, 4096), dtype=torch.uint8, device=device)
++    s_u8 = torch.full((g * 1024, 128), 127, dtype=torch.uint8, device=device)
++    for m_max, _cfg in _WOA_FAST_CFGS:
++        m_try = min(m_max, 513)
++        x = torch.zeros((m_try, g, 4096), dtype=torch.bfloat16, device=device)
++        for bf16_mul in (False, True):
++            _launch_wo_mxfp8_fast(x, w_u8, s_u8, bf16_mul)
++            if m_try <= 128:
++                _try_launch_wo_mxfp8_cpp(x, w_u8, s_u8, bf16_mul)
++            split = _woa_splitk()
++            if split > 1 and m_try <= _WOA_SPLITK_MAX_M:
++                _launch_wo_mxfp8_splitk(x, w_u8, s_u8, bf16_mul, split)
++    for m_cpp in (6, 16, 64, 128):
++        x = torch.zeros((m_cpp, g, 4096), dtype=torch.bfloat16, device=device)
++        _try_launch_wo_mxfp8_cpp(x, w_u8, s_u8, True)
++    _WARMED_DEVS.add(wkey)
++
++
++# Register-dequant MXFP8 thin GEMM (no LUT gathers). Per M bucket:
++# (max_m, (BM, BN, BK)); tuned on sm_80, G=2 (TP4). Above 512 tokens (prefill),
++# dequant_mxfp8_to_bf16 + cuBLAS einsum runs at ~260 TFLOPS regardless of e8m0.
++_WOA_FAST_CFGS = (
++    (16, (16, 32, 256)),
++    (32, (32, 32, 128)),
++    (48, (16, 64, 128)),
++    (96, (32, 32, 128)),
++    (192, (64, 32, 128)),
++    (512, (64, 64, 128)),
++)
++_READY_FAST: set = set()
++# data_ptr(w_scale) -> every E8M0 scale <= 134 (exact bf16 power-of-two path).
++_SCALE_BF16_OK: dict[int, tuple[weakref.ReferenceType, bool]] = {}
++
++
++@triton.jit(do_not_specialize=["M"])
++def wo_mxfp8_fast_kernel(
++    X,
++    W_u8,
++    S_u8,
++    Y,
++    M,
++    G: tl.constexpr,
++    N: tl.constexpr,
++    K: tl.constexpr,
++    SX,
++    SG,
++    BM: tl.constexpr,
++    BN: tl.constexpr,
++    BK: tl.constexpr,
++    BF16_MUL: tl.constexpr,
++):
++    pid_n = tl.program_id(0)
++    g = tl.program_id(1)
++    pid_m = tl.program_id(2)
++    n = pid_n * BN + tl.arange(0, BN)
++    m = pid_m * BM + tl.arange(0, BM)
++    k = tl.arange(0, BK)
++    KS: tl.constexpr = K // 32
++    acc = tl.zeros((BM, BN), tl.float32)
++    m_mask = m[:, None] < M
++    for i in range(K // BK):
++        kk = i * BK + k
++        a = tl.load(X + m[:, None] * SX + g * SG + kk[None, :], mask=m_mask, other=0.0)
++        # [BN, BK] fp8 bytes, K contiguous (coalesced).
++        wb = tl.load(W_u8 + (g * N + n[:, None]) * K + kk[None, :]).to(tl.int16)
++        # e4m3 -> bf16 bit pattern with exponent bias 7 left in place; the
++        # missing 2^120 is folded into the (exact power-of-two) block scale, so
++        # e4m3 subnormals are handled exactly too.
++        bits = ((wb & 0x80) << 8) | ((wb & 0x7F) << 4)
++        sb = tl.load(
++            S_u8
++            + (g * N + n[:, None]) * KS
++            + (i * (BK // 32) + tl.arange(0, BK // 32))[None, :]
++        ).to(tl.int32)
++        if BF16_MUL:
++            # 2^(s-127) * 2^120 == 2^(s-7) as a bf16 (requires 1 <= s <= 134).
++            sbf = ((sb + 120) << 7).to(tl.int16).to(tl.bfloat16, bitcast=True)
++            wv = tl.reshape(bits.to(tl.bfloat16, bitcast=True), (BN, BK // 32, 32))
++            b = tl.reshape(wv * sbf[:, :, None], (BN, BK))
++        else:
++            wv = tl.reshape(
++                bits.to(tl.bfloat16, bitcast=True).to(tl.float32)
++                * 1.3292279957849158e36,  # 2^120
++                (BN, BK // 32, 32),
++            )
++            scale_bits = tl.where(sb == 0, 0x00400000, sb << 23)
++            sf = tl.where(sb == 255, 0x7FC00000, scale_bits).to(tl.float32, bitcast=True)
++            b = tl.reshape(wv * sf[:, :, None], (BN, BK)).to(tl.bfloat16)
++        tmp = tl.dot(a, tl.trans(b))
++        acc = tl.inline_asm_elementwise(
++            "add.rn.f32 $0, $1, $2;",
++            constraints="=f,f,f",
++            args=[acc, tmp],
++            dtype=tl.float32,
++            is_pure=True,
++            pack=1,
++        )
++    tl.store(
++        Y + (m[:, None] * G + g) * N + n[None, :],
++        acc.to(Y.dtype.element_ty),
++        mask=m_mask,
++    )
++
++
++def _fast_cfg(m: int):
++    for max_m, cfg in _WOA_FAST_CFGS:
++        if m <= max_m:
++            return cfg
++    return None
++
++
++# Split-K for decode-sized M: the (BM=16, BN=32) grid is only 1024/32 * G = 64
++# CTAs at TP4, each streaming 128 KiB of K serially (a 16-deep latency chain,
++# ~20 us cold-L2 on GA100). Splitting K eight ways (512 CTAs) takes 16.4 us; the fixed-order FP32
++# reduce kernel keeps the result deterministic.
++def _woa_splitk() -> int:
++    import os
++
++    return int(os.environ.get("VLLM_DSV41_WOA_SPLITK", "8"))
++
++
++_WOA_SPLITK_MAX_M = 16
++
++
++@triton.jit(do_not_specialize=["M"])
++def wo_mxfp8_splitk_kernel(
++    X,
++    W_u8,
++    S_u8,
++    P,
++    M,
++    G: tl.constexpr,
++    N: tl.constexpr,
++    K: tl.constexpr,
++    SX,
++    SG,
++    SPLIT: tl.constexpr,
++    BM: tl.constexpr,
++    BN: tl.constexpr,
++    BK: tl.constexpr,
++    BF16_MUL: tl.constexpr,
++):
++    pid0 = tl.program_id(0)
++    g = tl.program_id(1)
++    pid_m = tl.program_id(2)
++    pid_n = pid0 // SPLIT
++    ks = pid0 % SPLIT
++    n = pid_n * BN + tl.arange(0, BN)
++    m = pid_m * BM + tl.arange(0, BM)
++    k = tl.arange(0, BK)
++    KS: tl.constexpr = K // 32
++    KPER: tl.constexpr = K // SPLIT
++    acc = tl.zeros((BM, BN), tl.float32)
++    m_mask = m[:, None] < M
++    for i in range(KPER // BK):
++        kk = ks * KPER + i * BK + k
++        a = tl.load(X + m[:, None] * SX + g * SG + kk[None, :], mask=m_mask, other=0.0)
++        wb = tl.load(W_u8 + (g * N + n[:, None]) * K + kk[None, :]).to(tl.int16)
++        bits = ((wb & 0x80) << 8) | ((wb & 0x7F) << 4)
++        sb = tl.load(
++            S_u8
++            + (g * N + n[:, None]) * KS
++            + ((ks * KPER + i * BK) // 32 + tl.arange(0, BK // 32))[None, :]
++        ).to(tl.int32)
++        if BF16_MUL:
++            sbf = ((sb + 120) << 7).to(tl.int16).to(tl.bfloat16, bitcast=True)
++            wv = tl.reshape(bits.to(tl.bfloat16, bitcast=True), (BN, BK // 32, 32))
++            b = tl.reshape(wv * sbf[:, :, None], (BN, BK))
++        else:
++            wv = tl.reshape(
++                bits.to(tl.bfloat16, bitcast=True).to(tl.float32)
++                * 1.3292279957849158e36,  # 2^120
++                (BN, BK // 32, 32),
++            )
++            scale_bits = tl.where(sb == 0, 0x00400000, sb << 23)
++            sf = tl.where(sb == 255, 0x7FC00000, scale_bits).to(tl.float32, bitcast=True)
++            b = tl.reshape(wv * sf[:, :, None], (BN, BK)).to(tl.bfloat16)
++        tmp = tl.dot(a, tl.trans(b))
++        acc = tl.inline_asm_elementwise(
++            "add.rn.f32 $0, $1, $2;",
++            constraints="=f,f,f",
++            args=[acc, tmp],
++            dtype=tl.float32,
++            is_pure=True,
++            pack=1,
++        )
++    tl.store(
++        P + ((ks * M + m[:, None]) * G + g) * N + n[None, :],
++        acc,
++        mask=m_mask,
++    )
++
++
++@triton.jit
++def wo_splitk_reduce_kernel(P, Y, TOTAL, SPLIT: tl.constexpr, BLOCK: tl.constexpr):
++    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    mask = offs < TOTAL
++    acc = tl.load(P + offs, mask=mask, other=0.0)
++    for s in tl.static_range(1, SPLIT):
++        v = tl.load(P + s * TOTAL + offs, mask=mask, other=0.0)
++        acc = tl.inline_asm_elementwise(
++            "add.rn.f32 $0, $1, $2;",
++            constraints="=f,f,f",
++            args=[acc, v],
++            dtype=tl.float32,
++            is_pure=True,
++            pack=1,
++        )
++    tl.store(Y + offs, acc.to(Y.dtype.element_ty), mask=mask)
++
++
++def _launch_wo_mxfp8_splitk(x, w_u8, s_u8, bf16_mul, split):
++    m, g, _ = x.shape
++    bm, bn, bk = 16, 32, 128
++    n_out, k_in = 1024, 4096
++    part = torch.empty((split, m, g, n_out), device=x.device, dtype=torch.float32)
++    out = torch.empty((m, g, n_out), device=x.device, dtype=x.dtype)
++    wo_mxfp8_splitk_kernel[(triton.cdiv(n_out, bn) * split, g, triton.cdiv(m, bm))](
++        x,
++        w_u8,
++        s_u8,
++        part,
++        m,
++        g,
++        n_out,
++        k_in,
++        x.stride(0),
++        x.stride(1),
++        split,
++        bm,
++        bn,
++        bk,
++        bf16_mul,
++        num_warps=4,
++        num_stages=3,
++    )
++    total = m * g * n_out
++    wo_splitk_reduce_kernel[(triton.cdiv(total, 1024),)](
++        part, out, total, split, 1024, num_warps=4
++    )
++    _READY_FAST.add((x.device.index, "splitk", split, g, bf16_mul))
++    return out
++
++
++def _launch_wo_mxfp8_fast(x, w_u8, s_u8, bf16_mul):
++    m, g, _ = x.shape
++    bm, bn, bk = _fast_cfg(m)
++    out = torch.empty((m, g, 1024), device=x.device, dtype=x.dtype)
++    wo_mxfp8_fast_kernel[(triton.cdiv(1024, bn), g, triton.cdiv(m, bm))](
++        x,
++        w_u8,
++        s_u8,
++        out,
++        m,
++        g,
++        1024,
++        4096,
++        x.stride(0),
++        x.stride(1),
++        bm,
++        bn,
++        bk,
++        bf16_mul,
++        num_warps=4,
++        num_stages=3,
++    )
++    _READY_FAST.add((x.device.index, bm, bn, bk, g, bf16_mul))
++    return out
++
++
++def _scale_bf16_ok(w_scale: torch.Tensor) -> bool | None:
++    key = w_scale.data_ptr()
++    entry = _SCALE_BF16_OK.get(key)
++    if entry is None or entry[0]() is not w_scale:
++        if torch.cuda.is_current_stream_capturing():
++            return None
++        su = w_scale.view(torch.uint8)
++        ok = bool(((su >= 1) & (su <= 134)).all().item())
++        _SCALE_BF16_OK[key] = (weakref.ref(w_scale), ok)
++        return ok
++    return entry[1]
++
++
++def _fallback_dequant_einsum(
++    x: torch.Tensor, w_fp8: torch.Tensor, w_scale: torch.Tensor
++) -> torch.Tensor:
++    m, g, k = x.shape
++    if (g <= 0 or k <= 0 or k % 32 or w_fp8.numel() % (g * k)
++            or w_scale.numel() * 32 != w_fp8.numel()
++            or w_fp8.element_size() != 1 or w_scale.element_size() != 1
++            or x.device != w_fp8.device or x.device != w_scale.device):
++        raise ValueError("Expected grouped MXFP8 weights and one byte per 32 values")
++    n_total = w_fp8.numel() // k
++    r = n_total // g
++    if m == 0:
++        return torch.empty((0, g, r), device=x.device, dtype=x.dtype)
++    if (
++        w_fp8.is_cuda
++        and x.device == w_fp8.device == w_scale.device
++        and w_fp8.element_size() == w_scale.element_size() == 1
++        and w_fp8.is_contiguous()
++        and w_scale.is_contiguous()
++        and w_fp8.data_ptr() % 16 == 0
++        and not torch.cuda.is_current_stream_capturing()
++    ):
++        from vllm.model_executor.layers.fused_moe.dsv4_mxfp4_decode import _ops_r2
++        from vllm.model_executor.layers.quantization.utils.marlin_utils_fp8 import (
++            get_dequant_mxfp8_scratch,
++        )
++
++        r2 = _ops_r2()
++        if r2 is not None and hasattr(r2, "dequant_row_mxfp8"):
++            w_bf16_2d, cached = get_dequant_mxfp8_scratch(
++                x.device, n_total, k, w_fp8, w_scale
++            )
++            if not cached:
++                r2.dequant_row_mxfp8(
++                    w_fp8.view(torch.uint8), w_scale.view(torch.uint8), w_bf16_2d
++                )
++            return torch.einsum("tgd,grd->tgr", x, w_bf16_2d.view(g, r, k)).to(x.dtype)
++
++    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
++        dequant_mxfp8_to_bf16,
++    )
++
++    w_bf16 = dequant_mxfp8_to_bf16(
++        w_fp8.reshape(n_total, k), w_scale.contiguous().view(torch.uint8).reshape(n_total, k // 32)
++    ).view(g, r, k)
++    return torch.einsum("tgd,grd->tgr", x, w_bf16).to(x.dtype)
++
++
++def thin_woa_mxfp8(
++    x: torch.Tensor, w_fp8: torch.Tensor, w_scale: torch.Tensor
++) -> torch.Tensor:
++    m, g, k = x.shape
++    if m == 0:
++        return torch.empty((0, g, w_fp8.shape[0] // g), device=x.device, dtype=x.dtype)
++    if not (
++        x.is_cuda
++        and x.dtype == torch.bfloat16
++        and x.ndim == 3
++        and g in _WOA_CFGS
++        and k == 4096
++        and x.stride(-1) == 1
++        and x.device == w_fp8.device == w_scale.device
++        and w_fp8.element_size() == w_scale.element_size() == 1
++        and w_fp8.is_contiguous()
++        and w_scale.is_contiguous()
++        and w_fp8.numel() == g * 1024 * 4096
++        and w_scale.numel() == g * 1024 * 128
++        and torch.cuda.get_device_capability(x.device) == (8, 0)
++    ):
++        return _fallback_dequant_einsum(x, w_fp8, w_scale)
++
++    # Checked once per weight outside capture (the eager profile/warmup run).
++    bf16_mul = bool(_scale_bf16_ok(w_scale))
++    w_u8 = w_fp8.view(torch.uint8)
++    s_u8 = w_scale.view(torch.uint8)
++    cpp_out = _try_launch_wo_mxfp8_cpp(x, w_u8, s_u8, bf16_mul)
++    if cpp_out is not None:
++        return cpp_out
++    split = _woa_splitk()
++    if split > 1 and 1 <= m <= _WOA_SPLITK_MAX_M and 4096 % (split * 128) == 0:
++        key = (x.device.index, "splitk", split, g, bf16_mul)
++        if key in _READY_FAST or not torch.cuda.is_current_stream_capturing():
++            return _launch_wo_mxfp8_splitk(x, w_u8, s_u8, bf16_mul, split)
++    cfg = _fast_cfg(m) if m >= 1 else None
++    if cfg is not None:
++        key = (x.device.index, *cfg, g, bf16_mul)
++        if key in _READY_FAST or not torch.cuda.is_current_stream_capturing():
++            return _launch_wo_mxfp8_fast(x, w_u8, s_u8, bf16_mul)
++
++    return _fallback_dequant_einsum(x, w_fp8, w_scale)
++
++
++def thin_woa_mxfp8_lut(
++    x: torch.Tensor, w_fp8: torch.Tensor, w_scale: torch.Tensor
++) -> torch.Tensor:
++    """Previous LUT-dequant kernel path (kept for A/B; ~20x slower on sm_80)."""
++    m, g, k = x.shape
++    if m == 0:
++        return torch.empty((0, g, w_fp8.shape[0] // g), device=x.device, dtype=x.dtype)
++    if not (
++        x.is_cuda
++        and x.dtype == torch.bfloat16
++        and x.ndim == 3
++        and g in _WOA_CFGS
++        and k == 4096
++        and x.stride(-1) == 1
++        and x.device == w_fp8.device == w_scale.device
++        and w_fp8.element_size() == w_scale.element_size() == 1
++        and w_fp8.is_contiguous()
++        and w_scale.is_contiguous()
++        and w_fp8.numel() == g * 1024 * 4096
++        and w_scale.numel() == g * 1024 * 128
++        and torch.cuda.get_device_capability(x.device) == (8, 0)
++    ):
++        return _fallback_dequant_einsum(x, w_fp8, w_scale)
++
++    bn, bk, warps, stages, max_m = _WOA_CFGS[g]
++    if not (1 <= m <= max_m):
++        return _fallback_dequant_einsum(x, w_fp8, w_scale)
++
++    bm = max(16, triton.next_power_of_2(m))
++    key = (x.device.index, bm, g)
++    if key not in _READY_FP8 and torch.cuda.is_current_stream_capturing():
++        return _fallback_dequant_einsum(x, w_fp8, w_scale)
++
++    v_lut, s_lut = _get_fp8_bf16_lut(x.device)
++    out = torch.empty((m, g, 1024), device=x.device, dtype=x.dtype)
++    wo_mxfp8_kernel[(triton.cdiv(1024, bn), g)](
++        x,
++        w_fp8.view(torch.uint8),
++        w_scale.view(torch.uint8),
++        v_lut,
++        s_lut,
++        out,
++        m,
++        g,
++        1024,
++        4096,
++        x.stride(0),
++        x.stride(1),
++        bm,
++        bn,
++        bk,
++        num_warps=warps,
++        num_stages=stages,
++        enable_fp_fusion=False,
++    )
++    _READY_FP8.add(key)
++    return out

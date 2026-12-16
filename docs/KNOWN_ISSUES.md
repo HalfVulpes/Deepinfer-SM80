@@ -1,6 +1,27 @@
 # Known issues
 
-## Fixed: some layers could use another index source's top-k beyond ~512 tokens
+## v0.2 Operational Notes (`4× 80G` Pure `TP=4` on `vllm@87d2ad0e7`)
+
+### 1. Hybrid `NV12 + NODE` topologies auto-resolve to `pcie_node` and skip `AmpereAllGather`
+- **Behavior**: Under `VLLM_DSV41_TP4_TOPO=auto`, `_detect_topology` requires all peer links to support direct NVLink P2P before enabling `AmpereAllGather`. Mixed nodes (such as GPUs `0–1` / `2–3` linked via `NV12` and cross-pair via PCIe `NODE`) return `votes=(1, 1, 1, 1)` and resolve to `pcie_node` by design, avoiding cross-root-complex Lamport hangs.
+- **Verification**: Confirmed on both a hybrid `NV12 + NODE` `4× GA100 80G` test node (`GPUs 0–3`) and forced `--topo pcie_node` (`M3` + `M4` + `M6`).
+
+### 2. Heterogeneous GPU SM counts diverge in CUDA Philox RNG
+- **Behavior**: Multi-GPU nodes with fused-off SMs across cards (e.g. `128 / 128 / 124 / 122` SMs across GPUs `0–3`) produce slightly different BF16 tensors from `torch.cuda` `normal_()`/`randn()` calls even under the same `torch.manual_seed(...)`, because PyTorch's CUDA Philox generator schedules CTAs per SM count.
+- **Fix / Guidance**: In replicated multi-rank tests or debug scripts that compare DP-sharded vs local outputs across GPUs, initialize weights/inputs on CPU and copy `.cuda()`. Fixed in [`tests/gpu/test_indexer_swa_parity.py`](../tests/gpu/test_indexer_swa_parity.py) (`check_vision_tp4`).
+
+### 3. Chunked prefill `M=3072` under `--topo nccl` on `79.28 GiB` GPUs
+- **Observed**: With `kv-cache-memory-bytes=2700000000` (`79.28 GiB` VRAM/GPU) and `--max-num-batched-tokens 3072`, `--topo nccl` left only `64–94 MiB` free after `16` concurrent decode streams and hit OOM trying to allocate `150 MiB` during the first `M=3072` `engram.wkv` `tensor_model_parallel_all_gather`. `--topo auto` and `--topo pcie_node` passed `16K`, `64K`, and `478K` prefill cleanly, and matching production's `--long-prefill-token-threshold 1536 --long-prefill-token-threshold-adaptive` prevents oversized prefill activation peaks.
+
+### 4. Base checkpoint `EXACT_STREAM_OK` BPE quirk
+- **Observed**: Prompting `DeepSeek-V4.1-Flash-1214` with literal `"Reply EXACT_STREAM_OK"` emits `"EXACT_ST\nSTREAM_OK"` (`token_ids=[9022, 13455, 32684, 201, ...]`) identically on both DeepInfer-SM80 v0.2 and production reference (`canoziia`), with matching position-3 `\n` logprobs (`-2.41` vs `-2.42`). [`tests/e2e/test_kv_isolation_torture.py`](../tests/e2e/test_kv_isolation_torture.py) uses `"STREAM_TEST_OK"` instead.
+
+### 5. `dsv41_opt_profile.py` topology default safety gate
+- By default (`VLLM_DSV41_OPT_PROFILE=auto` or `tp4`), [`vllm/dsv41_opt_profile.py`](../vllm_sm80_deepinfer/vllm/dsv41_opt_profile.py) leaves `VLLM_DSV41_TP4_TOPO` unset; production/benchmark scripts explicitly export `VLLM_DSV41_TP4_TOPO=auto` (or `pcie_node` / `nccl`).
+
+---
+
+## Historical v0.1.1 — Fixed: some layers could use another index source's top-k beyond ~512 tokens
 
 | | |
 | :--- | :--- |

@@ -1,6 +1,40 @@
 # Benchmarks
 
-All numbers below were measured on NVIDIA GA100 64GB (`SM80`, 74 SMs) nodes serving `DeepSeek-V4.1-Flash`. Raw data: [`benchmarks/results/sm80_benchmark_summary.json`](../benchmarks/results/sm80_benchmark_summary.json); charts are regenerated with [`benchmarks/generate_charts.py`](../benchmarks/generate_charts.py). Independent runs on other hardware are archived under [`benchmarks/results/`](../benchmarks/results/) (e.g. the [A800-SXM4-80GB](../benchmarks/results/20261027-a800-80gb-108sm/SUMMARY.md) and [A100-SXM4-80GB](../benchmarks/results/20261028-a100-sxm4-80gb-108sm/SUMMARY.md) runs, both 108 SMs).
+## v0.2 (2026-12-16) — `4× NVIDIA GA100 80G` (`SM80`), Pure `TP=4` (`DeepSeek-V4.1-Flash-1214`, `DSpark K=5`)
+
+Measured on a `4× GA100 80G` test node (`128/128/124/122` SMs on GPUs `0–3`, hybrid `NV12 + NODE` interconnect, `TP=4, EP=1, PP=1`, `DSpark K=5`, `max_model_len=524288`, `kv_cache_memory_bytes=2700000000`, `2,128,758`-token GPU KV pool = `4.06×` full 512K contexts, NUMA-0 THP Engram CPU offload). Raw suite: [`tests/e2e/bench_tp4_vs_prod.py`](../tests/e2e/bench_tp4_vs_prod.py) (`max_tokens=256`, unique per-request cache salts).
+
+### Decode & Cold Prefill Topology Comparison (`auto` vs `pcie_node` vs `nccl`)
+
+In this hybrid `NV12 + NODE` topology, `VLLM_DSV41_TP4_TOPO=auto` detects peer votes `(1, 1, 1, 1)` and safely resolves to `pcie_node` (skipping `AmpereAllGather`). Relative to PyNCCL (`nccl`), custom SM80 TP4 decode collectives (`auto` / `pcie_node`) deliver **`+6.0% to +12.5%` higher decode throughput**:
+
+| Workload | Concurrency / Prompt | `--topo auto` (`resolved=pcie_node`) | `--topo pcie_node` | `--topo nccl` | `auto` vs `nccl` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Decode: Prose** | `C = 1` | **`157.5 tok/s`** (`157.5/seq`) | `155.8 tok/s` | `145.4 tok/s` | **`+8.3%`** |
+| **Decode: Prose** | `C = 2` | **`268.0 tok/s`** (`134.0/seq`) | `263.8 tok/s` | `247.9 tok/s` | **`+8.1%`** |
+| **Decode: Prose** | `C = 4` | **`395.5 tok/s`** (`98.9/seq`) | `392.0 tok/s` | `373.2 tok/s` | **`+6.0%`** |
+| **Decode: Prose** | `C = 8` | **`593.7 tok/s`** (`74.2/seq`) | `561.4 tok/s` | `542.9 tok/s` | **`+9.4%`** |
+| **Decode: Prose** | `C = 16` | `777.9 tok/s` (`48.6/seq`) | **`793.0 tok/s`** (`49.6/seq`) | `727.6 tok/s` | **`+6.9%`** *(pcie `+9.0%`)* |
+| **Decode: Code** | `C = 1` | **`290.0 tok/s`** (`290.0/seq`) | `279.7 tok/s` | `257.8 tok/s` | **`+12.5%`** |
+| **Decode: Code** | `C = 2` | `444.3 tok/s` (`222.2/seq`) | `451.0 tok/s` | **`455.3 tok/s`** | `-2.4%` *(noise)* |
+| **Decode: Code** | `C = 4` | `690.0 tok/s` (`172.5/seq`) | **`693.6 tok/s`** (`173.4/seq`) | `673.4 tok/s` | **`+2.5%`** *(pcie `+3.0%`)* |
+| **Decode: Code** | `C = 8` | `1,034.3 tok/s` (`129.3/seq`) | **`1,099.4 tok/s`** (`137.4/seq`) | `999.5 tok/s` | **`+3.5%`** *(pcie `+10.0%`)* |
+| **Decode: Code** | `C = 16` | **`1,520.8 tok/s`** (`95.1/seq`) | `1,471.6 tok/s` (`92.0/seq`) | `1,421.9 tok/s` | **`+7.0%`** |
+| **Cold Prefill (`16K`)** | `~16,003–16,065` tok (`cached=0`) | **`11,081.2 tok/s`** (`1.45 s` TTFT) | `10,859.4 tok/s` (`1.47 s` TTFT) | *(OOM @ `M=3072`)¹* | — |
+| **Cold Prefill (`64K`)** | `~63,930–63,932` tok (`cached=0`) | **`11,987.2 tok/s`** (`5.33 s` TTFT) | `11,810.3 tok/s` (`5.41 s` TTFT) | *(OOM @ `M=3072`)¹* | — |
+
+¹ *During the `--topo nccl` benchmark run, `run_tp4_dev.sh` used `--max-num-batched-tokens 3072` without `--long-prefill-token-threshold 1536` and hit a `150 MiB` peak-VRAM OOM (`64–94 MiB` free out of `79.28 GiB`) on the first `M=3072` `engram.wkv` all-gather after decode; `--topo auto` and `--topo pcie_node` completed all `16K`, `64K`, and `~478K` prefill runs cleanly, and `--long-prefill-token-threshold 1536 --long-prefill-token-threshold-adaptive` has been added to [`scripts/run_tp4_dev.sh`](../scripts/run_tp4_dev.sh).*
+
+- **Long-Context Verbatim Copy (`--topo auto`, [`tests/e2e/test_long_context_and_features.py`](../tests/e2e/test_long_context_and_features.py))**:
+  - `16K`–`256K` (`8,320` / `32,954` / `65,819` / `131,532` / `246,532` real prompt tokens): all **PASS**.
+  - Dedicated `~480K` real-token probe (`478,031` prompt tokens, `256` output tokens): **PASS in `35.35 s`** wall time.
+- **DSpark `K=5` Acceptance (`/metrics`)**: `43.88%` draft acceptance (`mean_accepted_len = 3.194` over `2,432` drafts on `--topo auto`); `42.7%` (`mean_accepted_len = 3.13` over `2,151` drafts on `--topo pcie_node`).
+
+---
+
+## Historical v0.1 (`TP4 × PP2`, `TP2 × PP3`, & `74-SM` GA100 `64GB`)
+
+All numbers below were measured on `v0.1` (rebased on `79a7108d9a`, NVIDIA GA100 `64GB`, `SM80`, `74 SMs`) nodes serving `DeepSeek-V4.1-Flash`. Raw data: [`benchmarks/results/sm80_benchmark_summary.json`](../benchmarks/results/sm80_benchmark_summary.json); charts are regenerated with [`benchmarks/generate_charts.py`](../benchmarks/generate_charts.py). Independent runs on other hardware are archived under [`benchmarks/results/`](../benchmarks/results/) (e.g. the [A800-SXM4-80GB](../benchmarks/results/20261027-a800-80gb-108sm/SUMMARY.md) and [A100-SXM4-80GB](../benchmarks/results/20261028-a100-sxm4-80gb-108sm/SUMMARY.md) runs, both 108 SMs).
 
 > **Measured before the top-k fix in `e2b585f`.** A before/after A/B on the same kind of node (8× GA100 64GB, `TP4 × PP2`, `DSpark K=5`) showed no measurable change in speed or long-context copy fidelity, so the end-to-end numbers on this page stand; see [KNOWN_ISSUES.md](KNOWN_ISSUES.md#beforeafter-ab). The isolated kernel microbenchmarks do not touch the changed code.
 

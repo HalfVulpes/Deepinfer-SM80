@@ -1,147 +1,110 @@
 #!/usr/bin/env python3
-"""Print the GPU / toolchain facts that DeepInfer-SM80 depends on.
-
-Run this on the *compute node* that will host the engine, with the vLLM
-environment activated:
-
-    python scripts/verify_env.py
-
-Every number printed here maps to a tuning assumption in
-``patches/vllm-sm80-deepinfer.patch``: SM count drives the split-K heuristics,
-``capability major == 8`` selects ``TRITON_MLA_SPARSE_DSV41``, and the shared
-memory per SM caps the kernel tile sizes. Reporting the real values makes
-"74 SMs" style discrepancies visible instead of silent.
-"""
+# SPDX-License-Identifier: Apache-2.0
+"""Verify installed DeepInfer-SM80 v0.2 environment, 4 custom native libs, stock _C SWA ops, and FlashInfer."""
 
 from __future__ import annotations
 
-import os
-import platform
-import shutil
-import subprocess
+import argparse
+import ctypes
+import importlib
+import pathlib
 import sys
 
-# (min shared memory per SM in KiB, max shared memory per block in KiB)
-SMEM_BY_ARCH = {
-    (8, 0): (164, 163),
-    (8, 6): (100, 99),
-    (8, 9): (100, 99),
-    (9, 0): (228, 227),
-    (10, 0): (228, 227),
-    (12, 0): (228, 227),
-}
 
-
-def run(cmd: list[str]) -> str:
-    try:
-        return subprocess.run(
-            cmd, capture_output=True, text=True, timeout=30, check=False
-        ).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return ""
-
-
-def section(title: str) -> None:
-    print()
-    print(title)
-    print("-" * len(title))
+BLOCKED_MODULES = (
+    "vllm.models.deepseek_v41.common.host_kv_offload",
+    "vllm.models.deepseek_v41.common.engram_ssd",
+    "vllm.models.deepseek_v41.nvidia.ops.ep_collectives",
+)
 
 
 def main() -> int:
-    failures: list[str] = []
-    warnings: list[str] = []
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--allow-no-gpu", action="store_true", help="Pass inside CPU docker build without /dev/nvidia*")
+    args = ap.parse_args()
 
-    section("host")
-    print(f"hostname        : {platform.node()}")
-    print(f"kernel          : {platform.release()}")
-    print(f"python          : {platform.python_version()} ({sys.executable})")
-    print(f"cwd             : {os.getcwd()}")
+    import torch
+    import vllm
 
-    try:
-        import torch
-    except ImportError:
-        print()
-        print("error: torch is not importable; activate the vLLM environment first")
+    vllm_dir = pathlib.Path(vllm.__file__).resolve().parent
+    print(f"python : {sys.version.split()[0]}")
+    print(f"torch  : {torch.__version__}")
+    print(f"vllm   : {getattr(vllm, '__version__', 'unknown')} ({vllm_dir})")
+
+    if torch.cuda.is_available():
+        props = torch.cuda.get_device_properties(0)
+        print(f"gpu0   : {props.name} (sm_{props.major}{props.minor}, SMs={props.multi_processor_count})")
+        assert props.major == 8 and props.minor in (0, 6), f"Unsupported SM capability: sm_{props.major}{props.minor}"
+    elif not args.allow_no_gpu:
+        print("error: CUDA GPU not visible (pass --allow-no-gpu for CPU build verification)", file=sys.stderr)
         return 2
 
-    section("torch")
-    print(f"torch           : {torch.__version__}")
-    print(f"torch cuda      : {torch.version.cuda}")
-    print(f"cuda available  : {torch.cuda.is_available()}")
-    if not torch.cuda.is_available():
-        print()
-        print("error: torch sees no CUDA device (login node? wrong --gres?)")
-        return 3
+    # 1. Verify the 4 custom native C++/CUDA extensions compiled in v0.2
+    torch_libs = (
+        ("_dsv4_moe_C", (("_dsv4_moe_C", "abi"), ("_dsv4_moe2", "abi"))),
+        ("_dsv41_dense_mxfp8", (("_dsv41_dense_mxfp8", "streamk"), ("_dsv41_dense_mxfp8", "fused_gate_topk"))),
+        ("_dsv41_r2_C", (("_dsv41_r2_C", "woa_mxfp8_splitk"), ("_dsv41_r2_C", "fast_qrope_kv_mxfp8_insert"))),
+    )
+    for stem, checks in torch_libs:
+        matches = sorted(vllm_dir.glob(f"{stem}*.so"))
+        assert matches, f"Missing native extension matching {stem}*.so under {vllm_dir}"
+        torch.ops.load_library(str(matches[0]))
+        for ns_name, op_name in checks:
+            ns = getattr(torch.ops, ns_name)
+            assert hasattr(ns, op_name), f"Missing torch.ops.{ns_name}.{op_name} from {matches[0].name}"
+        print(f"ext ok : {matches[0].name}")
 
-    section("toolchain")
-    print(f"nvcc            : {shutil.which('nvcc') or '<not on PATH>'}")
-    nvcc = run(["nvcc", "--version"])
-    if nvcc:
-        for line in nvcc.splitlines():
-            if "release" in line:
-                print(f"nvcc version    : {line.strip()}")
-    for mod in ("triton", "tilelang", "flashinfer"):
+    engram_so = vllm_dir / "models" / "deepseek_v41" / "common" / "_dsv41_engram_cpu.so"
+    assert engram_so.is_file(), f"Missing Engram CPU extension: {engram_so}"
+    lib = ctypes.CDLL(str(engram_so))
+    for sym in ("engram_cpu_gather_bf16", "engram_cpu_gather_fp8"):
+        assert hasattr(lib, sym), f"Missing symbol {sym} in {engram_so.name}"
+    print(f"ext ok : {engram_so.relative_to(vllm_dir)}")
+
+    # Ensure dropped indexer/swa native extensions were NOT unnecessarily built
+    for dropped in ("_dsv41_indexer_C", "_dsv41_swa_C"):
+        leftover = list(vllm_dir.glob(f"{dropped}*.so"))
+        assert not leftover, f"Unexpected dropped extension present: {leftover}"
+
+    # 2. Verify stock vLLM _C SWA fused op & FlashInfer causal bidirectional wrapper
+    STOCK_SWA_OPS = (
+        "fused_deepseek_v4_kv_rope_insert",
+        "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert",
+        "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert",
+        "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert",
+    )
+    if torch.cuda.is_available():
+        from vllm.platforms import current_platform
+
+        current_platform.import_kernels()
+        for op in STOCK_SWA_OPS:
+            assert getattr(torch.ops._C, op).default is not None, f"Missing torch.ops._C.{op}"
+        print(f"_C SWA : {len(STOCK_SWA_OPS)} stock op(s) registered ({', '.join(STOCK_SWA_OPS[:2])}, ...)")
+    else:
+        c_lib = vllm_dir / "_C_stable_libtorch.abi3.so"
+        assert c_lib.is_file(), f"Missing stock vLLM _C library: {c_lib}"
+        blob = c_lib.read_bytes()
+        for op in STOCK_SWA_OPS:
+            assert op.encode("ascii") in blob, f"Missing symbol {op} in {c_lib.name}"
+        print(f"_C SWA : {len(STOCK_SWA_OPS)} stock op(s) verified in {c_lib.name} (no-GPU build)")
+
+    import flashinfer
+    assert hasattr(flashinfer, "BatchPrefillWithCausalBidirectionalRangesWrapper"), (
+        "FlashInfer BatchPrefillWithCausalBidirectionalRangesWrapper missing"
+    )
+    print("flashinfer: BatchPrefillWithCausalBidirectionalRangesWrapper OK")
+
+    # 3. Verify opt profile & zero blacklisted modules
+    import vllm.dsv41_opt_profile as opt_profile
+    assert hasattr(opt_profile, "apply"), "vllm.dsv41_opt_profile.apply missing"
+    for blocked in BLOCKED_MODULES:
         try:
-            m = __import__(mod)
-            print(f"{mod:<15} : {getattr(m, '__version__', '<no __version__>')}")
-        except ImportError:
-            print(f"{mod:<15} : <not installed>")
-
-    try:
-        import vllm
-    except ImportError:
-        print()
-        print("error: vllm is not importable; build/install the patched tree first")
-        return 2
-
-    print(f"vllm            : {vllm.__version__}")
-    print(f"vllm path       : {vllm.__file__}")
-
-    section("environment")
-    for name in (
-        "TORCH_CUDA_ARCH_LIST",
-        "VLLM_PP_LAYER_PARTITION",
-        "CUDA_HOME",
-    ):
-        print(f"{name:<24}= {os.environ.get(name, '<unset>')}")
-
-    section("devices")
-    for idx in range(torch.cuda.device_count()):
-        props = torch.cuda.get_device_properties(idx)
-        cap = (props.major, props.minor)
-        smem = SMEM_BY_ARCH.get(cap)
-        print(f"gpu {idx}: {props.name}")
-        print(f"  capability          : {props.major}.{props.minor}")
-        print(f"  SMs                 : {props.multi_processor_count}")
-        print(f"  total memory        : {props.total_memory / 2**30:.1f} GiB")
-        if smem is not None:
-            print(f"  smem / SM           : {smem[0]} KiB")
-            print(f"  smem / block (max)  : {smem[1]} KiB")
-        if props.major != 8:
-            failures.append(
-                f"gpu {idx} ({props.name}) is SM{props.major}{props.minor}, not Ampere: "
-                "the TRITON_MLA_SPARSE_DSV41 backend only claims major == 8"
-            )
-
-    section("assessment")
-    sm_counts = {
-        torch.cuda.get_device_properties(i).multi_processor_count
-        for i in range(torch.cuda.device_count())
-    }
-    if 108 in sm_counts:
-        warnings.append(
-            "SM count 108 detected (A100/A800-80GB SXM4). The patch comments and "
-            "benchmark headers still say '74 SMs'; the split heuristics read the "
-            "real count at runtime, but wave-aligned tunings were measured on 74."
-        )
-    for msg in warnings:
-        print(f"warn: {msg}")
-    for msg in failures:
-        print(f"FAIL: {msg}")
-    if not warnings and not failures:
-        print("ok: Ampere device with the SM count the tunings were measured on")
-    print()
-    return 1 if failures else 0
+            importlib.import_module(blocked)
+            raise AssertionError(f"Blacklisted module unexpectedly importable: {blocked}")
+        except ModuleNotFoundError:
+            pass
+    print("ALL_VERIFY_ENV_CHECKS_PASSED")
+    return 0
 
 
 if __name__ == "__main__":
